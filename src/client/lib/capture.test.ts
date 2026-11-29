@@ -19,11 +19,20 @@ vi.mock('./db', () => ({
   publishBroadcast: vi.fn(),
 }))
 
+type SessionStatus = 'loading' | 'anonymous' | 'authed'
+let sessionStatus: SessionStatus = 'authed'
+vi.mock('../store/session', () => ({
+  useSession: Object.assign(
+    (selector: (state: { status: SessionStatus }) => unknown) => selector({ status: sessionStatus }),
+    { getState: () => ({ status: sessionStatus }) },
+  ),
+}))
+
 import { api } from './api'
 import { publishBroadcast } from './db'
 import { initI18n } from './i18n'
 import { useUi } from '../store/ui'
-import { captureFromClipboard, extractUrl } from './capture'
+import { captureFromClipboard, extractUrl, offerClipboardCapture, resetClipboardOfferState } from './capture'
 
 const captureUrl = vi.mocked(api.capture.url)
 
@@ -38,6 +47,8 @@ function lastToast() {
 
 beforeEach(async () => {
   vi.clearAllMocks()
+  sessionStatus = 'authed'
+  resetClipboardOfferState()
   await initI18n()
 })
 
@@ -107,5 +118,35 @@ describe('captureFromClipboard', () => {
     const outcome = await captureFromClipboard()
     expect(outcome.status).toBe('failed')
     expect(lastToast()?.tone).toBe('danger')
+  })
+})
+
+describe('offerClipboardCapture', () => {
+  it('shows a tap-to-capture toast with an action when authed', () => {
+    expect(offerClipboardCapture(10_000)).toBe(true)
+    const toast = lastToast()
+    expect(toast?.tone).toBe('default')
+    expect(toast?.action?.label).toBeTruthy()
+  })
+
+  it('stays quiet for anonymous visitors', () => {
+    sessionStatus = 'anonymous'
+    expect(offerClipboardCapture(10_000)).toBe(false)
+    expect(useUi.getState().toasts).toHaveLength(0)
+  })
+
+  it('does not re-offer within the minimum gap', () => {
+    expect(offerClipboardCapture(10_000)).toBe(true)
+    expect(offerClipboardCapture(30_000)).toBe(false)
+    expect(useUi.getState().toasts).toHaveLength(1)
+    expect(offerClipboardCapture(100_000)).toBe(true)
+    expect(useUi.getState().toasts).toHaveLength(2)
+  })
+
+  it('backs off for a while after any capture attempt', async () => {
+    stubClipboard(() => Promise.resolve('plain text'))
+    await captureFromClipboard()
+    expect(offerClipboardCapture(Date.now() + 60_000)).toBe(false)
+    expect(offerClipboardCapture(Date.now() + 6 * 60_000)).toBe(true)
   })
 })

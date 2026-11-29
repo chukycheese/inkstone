@@ -95,6 +95,11 @@ const allowed = new Map([
     "/**\n * Reads the clipboard, captures the first URL through the same server\n * pipeline the iOS shortcut uses (jina enrichment, MCP write gate), and\n * reports the result as a toast. Never throws - UI callers only need to\n * clear their busy state.\n */",
     "/** Best-effort: sync pull first, then open - the fresh note is not in the store yet. */",
     "// A later sync will surface the note; opening stays optional.",
+    "/** Test seam: clears the time-based offer dedupe state. */",
+    "// iOS Safari rejects clipboard reads without a user gesture, so app entry cannot",
+    "// check the clipboard silently; the app offers a tap-to-capture toast instead",
+    "// and dedupes offers by time.",
+    "/** Offers capture on app entry and on refocus after the tab was backgrounded. */",
   ]],
   ["src/client/lib/autosave.ts", [
     "/**\n * Autosave scheduling for the editor.\n *\n * Short notes save on the user's own `autoSaveDelay`. Long notes add delay as\n * they grow: every save sends the whole body and queues a full-text re-index of\n * it, so typing at the end of a 100k-character note would otherwise cost the\n * same as a fresh paragraph every time the writer pauses. The extra delay is\n * bounded, and content is written to the local outbox on every keystroke, so a\n * longer debounce never risks the draft.\n */",
