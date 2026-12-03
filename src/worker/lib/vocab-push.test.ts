@@ -70,6 +70,45 @@ describe('parseVocabTable', () => {
     expect(parseVocabTable('', 'n', 't')).toEqual([])
     expect(parseVocabTable('||||\n|-|-|-|\nno pipes here', 'n', 't')).toEqual([])
   })
+
+  it('reads optional CKCZ-87 columns from the header (IELTS layout)', () => {
+    const content = [
+      '| word | meaning | example | pos | synonyms | example_ko |',
+      '|---|---|---|---|---|---|',
+      '| pollution | 오염 | Air pollution is serious. | n. | contamination, smog | 대기 오염이 심각하다. |',
+      '| carbon footprint | 탄소 발자국 | Cycling cuts your carbon footprint. | phrase | - | 자전거는 탄소 발자국을 줄인다. |',
+    ].join('\n')
+    const words = parseVocabTable(content, 'n1', 'IELTS 기출 단어')
+    expect(words).toHaveLength(2)
+    expect(words[0]).toMatchObject({
+      word: 'pollution', meaning: '오염', example: 'Air pollution is serious.',
+      pos: 'n.', synonyms: 'contamination, smog', exampleKo: '대기 오염이 심각하다.',
+    })
+    expect(words[1]!.synonyms).toBeUndefined()
+  })
+
+  it('follows the header order and ignores unknown optional columns', () => {
+    const content = [
+      '| word | meaning | example | ipa | collocation |',
+      '|---|---|---|---|---|',
+      '| revoke | 취소하다 | They revoked the licence. | /rɪˈvəʊk/ | revoke a licence |',
+    ].join('\n')
+    const [entry] = parseVocabTable(content, 'n', 't')
+    expect(entry).toMatchObject({ word: 'revoke', ipa: '/rɪˈvəʊk/', collocation: 'revoke a licence' })
+  })
+
+  it('keeps parsing after a 6-column table when a later row is short', () => {
+    const content = [
+      '| word | meaning | example | pos | synonyms | example_ko |',
+      '|---|---|---|---|---|---|',
+      '| lonely | 외로운 | He felt lonely. |',
+      '| meadow | 초원 | The meadow is green. | n. | grassland | 초원은 푸르다. |',
+    ].join('\n')
+    const words = parseVocabTable(content, 'n', 't')
+    expect(words).toHaveLength(2)
+    expect(words[0]).toMatchObject({ word: 'lonely', meaning: '외로운', example: 'He felt lonely.' })
+    expect(words[1]!.synonyms).toBe('grassland')
+  })
 })
 
 describe('daysSinceStart', () => {
@@ -207,6 +246,24 @@ describe('buildWordPush', () => {
 
   it('returns null without words', () => {
     expect(buildWordPush([], '2026-10-12', 0)).toBeNull()
+  })
+
+  it('shows pronunciation, part of speech and synonyms when present (CKCZ-87)', () => {
+    const words: VocabWord[] = [{
+      ...fakeWord(0),
+      pos: 'n.',
+      ipa: '/pəˈluːʃn/',
+      synonyms: 'contamination, smog',
+      exampleKo: '대기 오염은 심각하다.',
+    }]
+    const body = buildWordPush(words, '2026-12-04', 0)!.body
+    expect(body).toContain('word0 /pəˈluːʃn/ (n.) — 뜻0 · contamination, smog')
+    expect(body).not.toContain('대기 오염')
+  })
+
+  it('ignores placeholder dashes for optional columns', () => {
+    const push = buildWordPush([{ ...fakeWord(0), pos: '-', ipa: '-', synonyms: '-' }], '2026-12-04', 0)!
+    expect(push.body).toContain('1. word0 — 뜻0')
   })
 })
 

@@ -29,6 +29,12 @@ export interface VocabWord {
   word: string
   meaning: string
   example: string
+  /** Optional CKCZ-87 columns; absent for older 3-column tables. */
+  pos?: string
+  ipa?: string
+  synonyms?: string
+  collocation?: string
+  exampleKo?: string
   noteId: string
   noteTitle: string
 }
@@ -64,13 +70,68 @@ export const VOCAB_SENT_META_PREFIX = 'vocab-push-sent:'
 
 const SLOT_LABELS = ['아침', '점심', '저녁'] as const
 
+/** Optional columns understood by the parser (CKCZ-87). */
+export type VocabColumn =
+  | 'word'
+  | 'meaning'
+  | 'example'
+  | 'pos'
+  | 'ipa'
+  | 'synonyms'
+  | 'collocation'
+  | 'exampleKo'
+
+const COLUMN_ALIASES: Record<string, VocabColumn> = {
+  word: 'word',
+  단어: 'word',
+  meaning: 'meaning',
+  meanings: 'meaning',
+  뜻: 'meaning',
+  해석: 'meaning',
+  korean: 'meaning',
+  example: 'example',
+  examples: 'example',
+  예문: 'example',
+  pos: 'pos',
+  partofspeech: 'pos',
+  품사: 'pos',
+  ipa: 'ipa',
+  pronunciation: 'ipa',
+  발음: 'ipa',
+  synonym: 'synonyms',
+  synonyms: 'synonyms',
+  동의어: 'synonyms',
+  collocation: 'collocation',
+  collocations: 'collocation',
+  콜로케이션: 'collocation',
+  exampleko: 'exampleKo',
+  exampletranslation: 'exampleKo',
+  예문해석: 'exampleKo',
+}
+
+function columnName(cell: string): VocabColumn | null {
+  const key = cell.toLowerCase().replace(/[\s_\-()[\]{}.]/g, '')
+  return COLUMN_ALIASES[key] ?? null
+}
+
+function headerColumns(cells: string[]): VocabColumn[] | null {
+  if (cells.length < 3) return null
+  const mapped = cells.map(columnName)
+  if (!mapped.every((column): column is VocabColumn => column !== null)) return null
+  if (!mapped.includes('word') || !mapped.includes('meaning') || !mapped.includes('example')) return null
+  return mapped
+}
+
 /**
  * Parses one vocab pool note body. Accepts Markdown table rows shaped
- * `| word | meaning-Korean | example-English |`; skips the header row,
- * separator rows, and blank rows. Never throws on malformed input.
+ * `| word | meaning-Korean | example-English |`, plus the optional CKCZ-87
+ * columns (pos, ipa, synonyms, collocation, example_ko). Column order is read
+ * from the header when present; notes without a header fall back to the
+ * original 3-column order. Skips header/separator/blank rows and never throws.
  */
 export function parseVocabTable(content: string, noteId: string, noteTitle: string): VocabWord[] {
   const out: VocabWord[] = []
+  let columns: VocabColumn[] | null = null
   for (const line of content.split('\n')) {
     const trimmed = line.trim()
     if (!trimmed.startsWith('|')) continue
@@ -79,11 +140,32 @@ export function parseVocabTable(content: string, noteId: string, noteTitle: stri
     if (parts.length > 0 && parts[parts.length - 1]!.trim() === '') parts = parts.slice(0, -1)
     const cells = parts.map((cell) => cell.trim())
     if (cells.length < 3) continue
-    const [word = '', meaning = '', example = ''] = cells
+    const [word = ''] = cells
     if (!word) continue
-    if (/^:?-+:?$/.test(word) && /^:?-+:?$/.test(meaning)) continue
-    if (/^(word|단어)$/i.test(word) && /^(meaning|뜻|해석|korean)$/i.test(meaning)) continue
-    out.push({ word, meaning, example, noteId, noteTitle })
+    if (/^:?-+:?$/.test(word)) continue
+    const header = headerColumns(cells)
+    if (header) {
+      columns = header
+      continue
+    }
+    const entry: VocabWord = { word, meaning: '', example: '', noteId, noteTitle }
+    if (columns) {
+      columns.forEach((column, index) => {
+        const value = cells[index] ?? ''
+        if (column === 'word') return
+        if (column === 'meaning') entry.meaning = value
+        else if (column === 'example') entry.example = value
+        else if (value && value !== '-') entry[column] = value
+      })
+    } else {
+      const [, meaning = '', example = '', ...rest] = cells
+      entry.meaning = meaning
+      entry.example = example
+      if (rest[0]) entry.pos = rest[0]
+      if (rest[1]) entry.synonyms = rest[1]
+      if (rest[2]) entry.exampleKo = rest[2]
+    }
+    out.push(entry)
   }
   return out
 }
@@ -315,7 +397,12 @@ export function buildWordPush(words: VocabWord[], day: string, slotIndex: number
       noteId = id
     }
   }
-  const lines = words.map((entry, index) => `${index + 1}. ${entry.word} — ${entry.meaning}`)
+  const lines = words.map((entry, index) => {
+    const pos = entry.pos && entry.pos !== '-' ? ` (${entry.pos})` : ''
+    const ipa = entry.ipa && entry.ipa !== '-' ? ` /${entry.ipa.replace(/^\/|\/$/g, '')}/` : ''
+    const syn = entry.synonyms && entry.synonyms !== '-' ? ` · ${entry.synonyms}` : ''
+    return `${index + 1}. ${entry.word}${ipa}${pos} — ${entry.meaning}${syn}`
+  })
   return {
     title: `오늘의 영어 단어 · ${label}`,
     body: `${day} 기출 ${words.length}단어\n${lines.join('\n')}\n탭하면 단어장에서 예문 보기`,
