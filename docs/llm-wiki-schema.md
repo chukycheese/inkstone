@@ -55,6 +55,9 @@ LLM Wiki는 지식베이스(KB)를 **계층**, **오퍼레이션**, **규율**�
 ### ingest — 수집
 - `POST /api/capture` `{title, url, content, folderId}`: URL 기반 서버 페치
   (r.jina.ai → arXiv는 HTML/ar5iv 폴백), 오디오 whisper 전사, PDF 처리.
+- Inbox 백필 크론: 하루 1회, `00 Inbox`에 남은 URL-only 캡처를 최대 5건까지
+  r.jina.ai로 전문 보강한다. 같은 URL 캡처가 이미 있으면 1개만 남기고 나머지는
+  휴지통으로 보낸다 (D1 읽기만으로 중복 정리 후 필요한 건만 페치).
 - `POST /api/distill` `{note_id?, limit?, folder_id?, dry_run?}`: raw → wiki 정제.
   매시간 크론이 일일 3건 이내로 자동 실행(뉴런 예산), 수동 호출은 무제한.
 

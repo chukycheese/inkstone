@@ -6,6 +6,7 @@ import { drainAllFtsQueues } from './db/fts'
 import { drainAiIndexQueue } from './mcp/ai-search'
 import { drainDistillQueue } from './routes/distill'
 import { runWikiLint } from './routes/lint'
+import { runInboxEnrich } from './lib/inbox-enrich'
 import { runVocabPush } from './lib/vocab-push'
 import { runWorkoutReminders } from './lib/push-triggers'
 import { shouldRunBackupSweep, shouldRunMaintenance } from './lib/cron-schedule'
@@ -75,6 +76,7 @@ export default {
           drainAiIndexQueue(env, 300),
           drainDistillQueue(env, ctx, 3),
           runWikiLint(env, ctx),
+          runInboxEnrich(env, ctx, 5),
           drainAllFtsQueues(env.DB),
         )
       }

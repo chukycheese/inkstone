@@ -12,7 +12,8 @@
  *   schedule setting goes down to `hourly` and `sixHourly` is the default
  *   (BACKUP_INTERVALS); the sweep itself decides who is due.
  * - Everything else is not minute-critical and runs twice a day, at 01:00 and
- *   13:00 UTC (10:00 and 22:00 KST).
+ *   13:00 UTC (10:00 and 22:00 KST). The Inbox enrich backfill also self-caps
+ *   to one small batch per UTC day (CKCZ-17).
  * Vocab pushes are not gated at all: their KST slots need minute punctuality.
  */
 
