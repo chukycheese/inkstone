@@ -202,7 +202,7 @@ export function deriveCaptureTitle(content: string, url: string): string {
   return title.replace(/^#+\s*/, '').replace(/^Title:\s*/i, '')
 }
 
-const FOOTER_LINE = /^>\s*(출처|수집|PDF 원문|오디오 출처|audio source)\s*[:：]/i
+const FOOTER_LINE = /^>\s*(출처|수집|PDF 원문|오디오 출처|audio source)\s*[:\uFF1A]/i
 const FAILED_PDF_LINE = /PDF 본문|HTML 링크로 다시 공유/i
 
 /**
@@ -230,7 +230,7 @@ export function bareUrlCapture(content: string): string | null {
  * merely mention a link in their prose.
  */
 export function extractCaptureUrl(content: string): string | null {
-  const marker = content.match(/^>\s*(?:출처|PDF 원문|오디오 출처)\s*[:：]\s*(https?:\/\/\S+)/im)
+  const marker = content.match(/^>\s*(?:출처|PDF 원문|오디오 출처)\s*[:\uFF1A]\s*(https?:\/\/\S+)/im)
   if (marker) return marker[1]!.replace(/[)>.,;]+$/, '')
   return bareUrlCapture(content)
 }
