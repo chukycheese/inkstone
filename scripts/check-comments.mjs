@@ -175,6 +175,11 @@ const allowed = new Map([
   ["src/worker/db/fts.ts", [
     "/**\n * Most recently queued notes, newest first. A search uses the ids to read the\n * few notes whose index entry is still settling straight from `notes` instead\n * of abandoning FTS for a full-table LIKE scan.\n *\n * `truncated` means there are more queued notes than the window asked for —\n * the index is genuinely behind (bulk import, fresh database) and the caller\n * should fall back to the LIKE scan.\n */",
   ]],
+  ["src/worker/db/tags.ts", [
+    "// Tag note counts must start from note_tags. Without the explicit CROSS JOIN",
+    "// SQLite starts from notes(user_id) and rescans every note once per tag, which",
+    "// turns a personal tag list into hundreds of thousands of D1 row reads.",
+  ]],
   ["src/worker/db/writes.ts", [
     "/** Keeps tags, backlinks, full-text indexes, and change records consistent with note writes. */",
     "/**\n   * Content before this write, when the caller already loaded the row. Lets\n   * the FTS queue skip a re-index whose indexed text (the title plus the\n   * truncated body) did not actually change.\n   */",

@@ -92,7 +92,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_notes_trash ON notes(user_id, deleted_at)`,
   `CREATE INDEX IF NOT EXISTS idx_notes_title_key
      ON notes(user_id, title_key, deleted_at, created_at, id)`,
-  `CREATE INDEX IF NOT EXISTS idx_notes_user_id ON notes(user_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_notes_user_id
+     ON notes(user_id, id, deleted_at, is_archived)`,
 
   `CREATE TABLE IF NOT EXISTS tags (
     id TEXT PRIMARY KEY,
@@ -110,7 +111,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     tag_id TEXT NOT NULL,
     PRIMARY KEY (note_id, tag_id)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_id, note_id)`,
 
   `CREATE TABLE IF NOT EXISTS links (
     source_note_id TEXT NOT NULL,
@@ -580,6 +581,15 @@ const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
          ON folder_shares(grantee_user_id, folder_id)`,
       `CREATE INDEX IF NOT EXISTS idx_folder_shares_owner
          ON folder_shares(owner_user_id, folder_id)`,
+    ],
+  },
+  {
+    version: 16,
+    statements: [
+      `DROP INDEX IF EXISTS idx_note_tags_tag`,
+      `CREATE INDEX idx_note_tags_tag ON note_tags(tag_id, note_id)`,
+      `DROP INDEX IF EXISTS idx_notes_user_id`,
+      `CREATE INDEX idx_notes_user_id ON notes(user_id, id, deleted_at, is_archived)`,
     ],
   },
 ]

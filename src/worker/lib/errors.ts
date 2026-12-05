@@ -1,5 +1,6 @@
 import type { Context } from 'hono'
 import type { ApiErrorCode } from '@shared/types'
+import { d1ReadQuotaResponse, d1ReadQuotaRetryAfter } from './d1-quota'
 
 export class ApiError extends Error {
   constructor(
@@ -39,6 +40,8 @@ export function errorResponse(c: Context, err: unknown): Response {
       err.status,
     )
   }
+  const quotaRetryAfter = d1ReadQuotaRetryAfter(err)
+  if (quotaRetryAfter !== null) return d1ReadQuotaResponse(quotaRetryAfter)
   console.error('[inkstone] Unhandled error:', err)
 
   return c.json({ error: { code: 'internal', message: "Internal server error" } }, 500)

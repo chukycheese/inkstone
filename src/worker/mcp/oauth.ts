@@ -4,6 +4,7 @@ import { createMcpHandler } from 'agents/mcp/server'
 import { createApp } from '../app'
 import { initializeDatabase } from '../db/schema'
 import type { Env } from '../env'
+import { d1ReadQuotaResponse, d1ReadQuotaRetryAfter } from '../lib/d1-quota'
 import { consumeAttemptBudget, ThrottleError } from '../lib/throttle'
 import { verifyMcpApiKey } from './api-keys'
 import { createInkstoneMcpServer, type McpAuthProps } from './server'
@@ -13,6 +14,16 @@ const app = createApp()
 
 export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
   async fetch(request: Request): Promise<Response> {
+    try {
+      return await this.handleFetch(request)
+    } catch (error) {
+      const retryAfter = d1ReadQuotaRetryAfter(error)
+      if (retryAfter !== null) return d1ReadQuotaResponse(retryAfter)
+      throw error
+    }
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
     const database = await initializeDatabase(this.env)
     if (!await isMcpEnabled(this.env.DB)) {
       return Response.json({ error: 'MCP is disabled in Inkstone settings' }, { status: 403 })
