@@ -1,9 +1,16 @@
 
 import { toPlainText } from '@shared/markdown-utils'
 import { truncateText } from '@shared/text-utils'
+import type { RelatedNote, SuggestedTag } from '@shared/types'
 import { getMeta, selectQueueUsersRoundRobin, setMeta } from '../db/metadata'
 import { noteAccessSql } from '../db/shared'
 import type { Env } from '../env'
+import {
+  collectExcludedTags,
+  escapeLikePattern,
+  extractContentKeywords,
+  normalizeTagCandidate,
+} from './semantic-tags'
 
 export const AI_EMBEDDING_MODEL = '@cf/baai/bge-m3'
 const AI_EMBEDDING_DIMS = 1024
@@ -695,5 +702,310 @@ export function semanticSnippet(excerpt: string, radius = 90): string {
   const plain = toPlainText(excerpt).replace(/\s+/g, ' ').trim()
   if (!plain) return ''
   return truncateText(plain, radius * 2) + (plain.length > radius * 2 ? '…' : '')
+}
+
+export const RELATED_NOTES_DEFAULT_LIMIT = 3
+export const RELATED_NOTES_MAX_LIMIT = 10
+export const SUGGEST_TAGS_DEFAULT_LIMIT = 5
+export const SUGGEST_TAGS_MAX_LIMIT = 10
+const RELATED_HYDRATE_MULTIPLIER = 3
+const RELATED_FALLBACK_SCAN_LIMIT = 20
+const SUGGEST_TAG_SIMILAR_NOTES_LIMIT = 8
+const SUGGEST_TAG_MIN_SIMILARITY = 0.2
+const USER_TAG_LOOKUP_LIMIT = 100
+
+export interface RelatedNoteInput {
+  id: string
+  title: string
+  content: string
+  tags?: readonly string[]
+}
+
+export interface SuggestTagsInput {
+  noteId?: string
+  title: string
+  content: string
+  existingTags?: readonly string[]
+  limit?: number
+}
+
+export async function findRelatedNotes(
+  env: Env,
+  db: D1Database,
+  userId: string,
+  note: RelatedNoteInput,
+  requestedLimit = RELATED_NOTES_DEFAULT_LIMIT,
+): Promise<{ related: RelatedNote[]; mode: 'semantic' | 'fallback' }> {
+  const limit = Math.max(1, Math.min(RELATED_NOTES_MAX_LIMIT, Math.trunc(requestedLimit) || RELATED_NOTES_DEFAULT_LIMIT))
+
+  if (env.AI && await isAiSearchEnabled(db, userId)) {
+    try {
+      const sourceVector = await loadOrEmbedNoteVector(env.AI, db, userId, note)
+      const entry = await loadSemanticCandidates(db, userId, {})
+      const scored = entry.candidates
+        .filter((candidate) => candidate.id !== note.id)
+        .map((candidate) => ({
+          id: candidate.id,
+          score: cosineSimilarity(sourceVector, candidate.vector),
+        }))
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+
+      if (scored.length > 0) {
+        const shortlist = scored.slice(0, limit * RELATED_HYDRATE_MULTIPLIER).map((item) => item.id)
+        const hydrated = await hydrateSemanticNotes(db, userId, shortlist, {})
+        const byId = new Map(hydrated.map((row) => [row.id, row]))
+        const related: RelatedNote[] = []
+        for (const item of scored) {
+          if (related.length >= limit) break
+          const row = byId.get(item.id)
+          if (!row || row.id === note.id) continue
+          related.push({
+            id: row.id,
+            title: row.title,
+            excerpt: row.excerpt,
+            updatedAt: row.updated_at,
+            score: Number(item.score.toFixed(4)),
+          })
+        }
+        if (related.length > 0) {
+          related.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+          return { related, mode: 'semantic' }
+        }
+      }
+    } catch (error) {
+      console.warn('[inkstone] Related notes semantic lookup failed; falling back:', error instanceof Error ? error.message : error)
+    }
+  }
+
+  return {
+    related: await findRelatedNotesFallback(db, userId, note, limit),
+    mode: 'fallback',
+  }
+}
+
+async function loadOrEmbedNoteVector(
+  ai: NonNullable<Env['AI']>,
+  db: D1Database,
+  userId: string,
+  note: RelatedNoteInput,
+): Promise<Float32Array> {
+  const existing = await db.prepare(
+    `SELECT e.vector FROM ai_note_embeddings e
+      WHERE e.note_id = ?1 AND (
+        e.user_id = ?2 OR EXISTS (
+          SELECT 1 FROM notes n
+          WHERE n.id = e.note_id AND n.user_id = e.user_id
+            AND n.deleted_at IS NULL AND ${noteAccessSql('n', '?2')}
+        )
+      )
+      LIMIT 1`,
+  ).bind(note.id, userId).first<{ vector: ArrayBuffer }>()
+  if (existing?.vector) return decodeVector(existing.vector)
+  const text = `${note.title}\n${note.content}`.slice(0, EMBED_TEXT_MAX_CHARS)
+  return embedText(ai, text)
+}
+
+async function findRelatedNotesFallback(
+  db: D1Database,
+  userId: string,
+  note: RelatedNoteInput,
+  limit: number,
+): Promise<RelatedNote[]> {
+  const noteTags = [...new Set((note.tags ?? []).map((tag) => tag.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean))]
+  const keywords = extractContentKeywords(note.title, note.content, new Set(), 5).map((kw) => kw.name)
+  if (noteTags.length === 0 && keywords.length === 0) return []
+
+  const binds: unknown[] = [userId, note.id]
+  const conditions: string[] = []
+  let sharedTagExpr = '0'
+
+  if (noteTags.length > 0) {
+    binds.push(JSON.stringify(noteTags))
+    const tagsBind = `?${binds.length}`
+    sharedTagExpr = `(SELECT COUNT(*) FROM note_tags nt JOIN tags t ON t.id = nt.tag_id
+      WHERE nt.note_id = n.id AND t.user_id = n.user_id
+        AND lower(t.name) IN (SELECT value FROM json_each(${tagsBind})))`
+    conditions.push(`EXISTS (SELECT 1 FROM note_tags nt JOIN tags t ON t.id = nt.tag_id
+      WHERE nt.note_id = n.id AND t.user_id = n.user_id
+        AND lower(t.name) IN (SELECT value FROM json_each(${tagsBind})))`)
+  }
+
+  for (const keyword of keywords) {
+    binds.push(`%${escapeLikePattern(keyword)}%`)
+    const kwBind = `?${binds.length}`
+    conditions.push(`(n.title LIKE ${kwBind} ESCAPE '\\' OR n.excerpt LIKE ${kwBind} ESCAPE '\\')`)
+  }
+
+  binds.push(RELATED_FALLBACK_SCAN_LIMIT)
+  const limitBind = `?${binds.length}`
+
+  const { results } = await db.prepare(
+    `SELECT n.id, n.title, n.excerpt, n.updated_at, ${sharedTagExpr} AS shared_tags
+      FROM notes n
+      WHERE ${noteAccessSql('n', '?1')}
+        AND n.deleted_at IS NULL
+        AND n.id != ?2
+        AND (${conditions.join(' OR ')})
+      ORDER BY shared_tags DESC, n.updated_at DESC
+      LIMIT ${limitBind}`,
+  ).bind(...binds).all<{
+    id: string
+    title: string
+    excerpt: string
+    updated_at: number
+    shared_tags: number
+  }>()
+
+  const scored: RelatedNote[] = results.map((row) => {
+    const titleLower = row.title.toLowerCase()
+    const excerptLower = row.excerpt.toLowerCase()
+    let keywordScore = 0
+    for (const keyword of keywords) {
+      if (titleLower.includes(keyword)) keywordScore += 2
+      else if (excerptLower.includes(keyword)) keywordScore += 1
+    }
+    const rawScore = (row.shared_tags ?? 0) * 3 + keywordScore
+    const maxPossible = Math.max(1, noteTags.length * 3 + keywords.length * 2)
+    return {
+      id: row.id,
+      title: row.title,
+      excerpt: row.excerpt,
+      updatedAt: row.updated_at,
+      score: Number(Math.min(1, rawScore / maxPossible).toFixed(4)),
+    }
+  })
+
+  return scored
+    .sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+    .slice(0, limit)
+}
+
+export async function suggestSemanticTags(
+  env: Env,
+  db: D1Database,
+  userId: string,
+  input: SuggestTagsInput,
+): Promise<{ tags: SuggestedTag[]; mode: 'semantic' | 'fallback' }> {
+  const limit = Math.max(
+    1,
+    Math.min(SUGGEST_TAGS_MAX_LIMIT, Math.trunc(input.limit ?? SUGGEST_TAGS_DEFAULT_LIMIT) || SUGGEST_TAGS_DEFAULT_LIMIT),
+  )
+  const excluded = collectExcludedTags(input.content, input.existingTags)
+
+  const { results: userTagRows } = await db.prepare(
+    `SELECT name FROM tags WHERE user_id = ?1 ORDER BY created_at DESC LIMIT ?2`,
+  ).bind(userId, USER_TAG_LOOKUP_LIMIT).all<{ name: string }>()
+  const canonicalByLower = new Map<string, string>()
+  for (const row of userTagRows) {
+    const lower = row.name.toLowerCase()
+    if (!canonicalByLower.has(lower)) canonicalByLower.set(lower, row.name)
+  }
+
+  const semanticScores = new Map<string, { name: string; score: number }>()
+  let usedSemantic = false
+
+  if (env.AI && await isAiSearchEnabled(db, userId)) {
+    try {
+      const text = `${input.title}\n${input.content}`.slice(0, EMBED_TEXT_MAX_CHARS)
+      if (text.trim()) {
+        const queryVector = await embedText(env.AI, text)
+        usedSemantic = true
+        const entry = await loadSemanticCandidates(db, userId, {})
+        const similar = entry.candidates
+          .filter((candidate) => candidate.id !== input.noteId)
+          .map((candidate) => ({
+            id: candidate.id,
+            score: cosineSimilarity(queryVector, candidate.vector),
+          }))
+          .filter((item) => item.score >= SUGGEST_TAG_MIN_SIMILARITY)
+          .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+          .slice(0, SUGGEST_TAG_SIMILAR_NOTES_LIMIT)
+
+        if (similar.length > 0) {
+          const scoreByNote = new Map(similar.map((item) => [item.id, item.score]))
+          const { results: tagRows } = await db.prepare(
+            `SELECT nt.note_id, t.name
+              FROM note_tags nt
+              JOIN tags t ON t.id = nt.tag_id
+              JOIN notes n ON n.id = nt.note_id
+              WHERE nt.note_id IN (SELECT value FROM json_each(?2))
+                AND t.user_id = n.user_id
+                AND n.deleted_at IS NULL
+                AND ${noteAccessSql('n', '?1')}`,
+          ).bind(userId, JSON.stringify(similar.map((item) => item.id))).all<{ note_id: string; name: string }>()
+
+          for (const row of tagRows) {
+            const normalized = normalizeTagCandidate(row.name)
+            if (!normalized) continue
+            const lower = normalized.toLowerCase()
+            if (excluded.has(lower)) continue
+            const sim = scoreByNote.get(row.note_id) ?? 0
+            const prev = semanticScores.get(lower)
+            const canonical = canonicalByLower.get(lower) ?? normalized
+            if (prev) {
+              prev.score = Math.min(1, prev.score + sim * 0.5)
+            } else {
+              semanticScores.set(lower, { name: canonical, score: Math.min(1, sim) })
+            }
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[inkstone] Semantic tag suggestion failed; falling back:', error instanceof Error ? error.message : error)
+      usedSemantic = false
+    }
+  }
+
+  const combined = new Map<string, SuggestedTag>()
+  for (const [lower, item] of semanticScores) {
+    combined.set(lower, {
+      name: item.name,
+      score: Number(item.score.toFixed(4)),
+      source: 'semantic',
+      existing: canonicalByLower.has(lower),
+    })
+  }
+
+  const lexicalKeywords = extractContentKeywords(input.title, input.content, excluded, limit * 2)
+  const maxLexical = Math.max(1, lexicalKeywords[0]?.score ?? 1)
+
+  const hayLower = `${input.title}\n${input.content}`.toLowerCase()
+  for (const [lower, canonical] of canonicalByLower) {
+    if (excluded.has(lower) || combined.has(lower)) continue
+    if (hayLower.includes(lower)) {
+      combined.set(lower, {
+        name: canonical,
+        score: 0.75,
+        source: 'lexical',
+        existing: true,
+      })
+    }
+  }
+
+  for (const kw of lexicalKeywords) {
+    const lower = kw.name.toLowerCase()
+    if (combined.has(lower)) continue
+    const canonical = canonicalByLower.get(lower) ?? kw.name
+    combined.set(lower, {
+      name: canonical,
+      score: Number((0.6 * (kw.score / maxLexical)).toFixed(4)),
+      source: 'lexical',
+      existing: canonicalByLower.has(lower),
+    })
+  }
+
+  const tags = [...combined.values()]
+    .sort((a, b) =>
+      (a.source === b.source ? 0 : a.source === 'semantic' ? -1 : 1) ||
+      b.score - a.score ||
+      a.name.localeCompare(b.name),
+    )
+    .slice(0, limit)
+
+  return {
+    tags,
+    mode: usedSemantic && semanticScores.size > 0 ? 'semantic' : 'fallback',
+  }
 }
 

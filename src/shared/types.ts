@@ -604,6 +604,31 @@ export interface McpAiSearchStatus {
   reason: 'no_ai_binding' | null
 }
 
+export interface RelatedNote {
+  id: string
+  title: string
+  excerpt: string
+  updatedAt: number
+  score: number
+}
+
+export interface RelatedNotesResponse {
+  related: RelatedNote[]
+  mode: 'semantic' | 'fallback'
+}
+
+export interface SuggestedTag {
+  name: string
+  score: number
+  source: 'semantic' | 'lexical'
+  existing: boolean
+}
+
+export interface SuggestTagsResponse {
+  tags: SuggestedTag[]
+  mode: 'semantic' | 'fallback'
+}
+
 export interface McpSettingsInfo {
   enabled: boolean
   canManageGlobal: boolean

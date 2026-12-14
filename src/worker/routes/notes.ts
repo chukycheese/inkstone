@@ -27,7 +27,18 @@ import { broadcastCursor, broadcastUserCursor, originOf, scheduleFtsDrain } from
 import { assertContentSize, clampInt, JSON_BODY_LIMITS, readJson } from '../lib/request'
 import { requireAuth } from '../middleware/auth'
 import { noteAccessSql, noteWriteAccessSql } from '../db/shared'
-import { aiDeleteNeededSql, embedTextUnchanged, enqueueNoteIndex, noteIndexQueueStatement } from '../mcp/ai-search'
+import {
+  aiDeleteNeededSql,
+  embedTextUnchanged,
+  enqueueNoteIndex,
+  findRelatedNotes,
+  noteIndexQueueStatement,
+  RELATED_NOTES_DEFAULT_LIMIT,
+  RELATED_NOTES_MAX_LIMIT,
+  SUGGEST_TAGS_DEFAULT_LIMIT,
+  SUGGEST_TAGS_MAX_LIMIT,
+  suggestSemanticTags,
+} from '../mcp/ai-search'
 
 export const notesRoutes = new Hono<AppBindings>()
 
@@ -1006,6 +1017,58 @@ notesRoutes.get('/:id/backlinks', async (c) => {
       context: linkContext(r.content, note.title),
     })),
   })
+})
+
+notesRoutes.get('/:id/related', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  const note = await loadNoteRow(c.env.DB, userId, id)
+  if (note.deleted_at !== null) throw ApiError.notFound('Note not found')
+  const limit = clampInt(c.req.query('limit'), 1, RELATED_NOTES_MAX_LIMIT, RELATED_NOTES_DEFAULT_LIMIT)
+  const result = await findRelatedNotes(
+    c.env,
+    c.env.DB,
+    userId,
+    {
+      id: note.id,
+      title: note.title,
+      content: note.content,
+      tags: splitTags(note.tag_names),
+    },
+    limit,
+  )
+  return c.json(result)
+})
+
+notesRoutes.post('/:id/suggest-tags', async (c) => {
+  const userId = c.get('userId')
+  const id = c.req.param('id')
+  const note = await loadNoteRow(c.env.DB, userId, id)
+  if (note.deleted_at !== null) throw ApiError.notFound('Note not found')
+
+  let body: { title?: unknown; content?: unknown; limit?: unknown } = {}
+  const rawType = c.req.header('Content-Type') ?? ''
+  if (rawType.includes('application/json')) {
+    body = await readJson<typeof body>(c, JSON_BODY_LIMITS.note)
+  }
+
+  const title = typeof body.title === 'string' ? body.title : note.title
+  const content = typeof body.content === 'string' ? body.content : note.content
+  const limit = clampInt(
+    body.limit === undefined ? undefined : String(body.limit),
+    1,
+    SUGGEST_TAGS_MAX_LIMIT,
+    SUGGEST_TAGS_DEFAULT_LIMIT,
+  )
+
+  const result = await suggestSemanticTags(c.env, c.env.DB, userId, {
+    noteId: note.id,
+    title,
+    content,
+    existingTags: splitTags(note.tag_names),
+    limit,
+  })
+  return c.json(result)
 })
 
 

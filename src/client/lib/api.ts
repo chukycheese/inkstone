@@ -30,10 +30,12 @@ import type {
   PublicUser,
   PublicNote,
   PushTriggers,
+  RelatedNotesResponse,
   SearchResponse,
   SessionInfo,
   ShareInfo,
   ShareListItem,
+  SuggestTagsResponse,
   SyncResponse,
   Tag,
   TestConnectionResult,
@@ -370,6 +372,18 @@ export const api = {
       request<Note>(`/api/notes/${id}/versions/${versionId}/restore`, { method: 'POST' }),
     backlinks: (id: string, signal?: AbortSignal) =>
       request<{ backlinks: Backlink[] }>(`/api/notes/${id}/backlinks`, { signal }),
+    related: (id: string, signal?: AbortSignal) =>
+      request<RelatedNotesResponse>(`/api/notes/${id}/related`, { signal }),
+    suggestTags: (
+      id: string,
+      body: { title?: string; content?: string; limit?: number } = {},
+      signal?: AbortSignal,
+    ) =>
+      request<SuggestTagsResponse>(`/api/notes/${id}/suggest-tags`, {
+        method: 'POST',
+        body,
+        signal,
+      }),
   },
 
   folders: {
