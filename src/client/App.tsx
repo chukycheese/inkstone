@@ -15,6 +15,23 @@ const AppShell = lazy(() =>
 const SharePage = lazy(() =>
   import('./features/share/SharePage').then((module) => ({ default: module.SharePage })),
 )
+const EnglishStudyView = lazy(() =>
+  import('./features/english/EnglishStudyView').then((module) => ({ default: module.EnglishStudyView })),
+)
+
+interface StudyRoute {
+  noteId: string | null
+  day?: string
+}
+
+function parseStudyRoute(): StudyRoute | null {
+  const path = location.pathname
+  const day = new URLSearchParams(location.search).get('day') ?? undefined
+  const withId = /^\/study\/([0-9a-hjkmnp-tv-z]{26})\/?$/i.exec(path)
+  if (withId) return { noteId: withId[1]!, day }
+  if (/^\/study\/?$/.test(path)) return { noteId: null, day }
+  return null
+}
 
 export function App() {
 
@@ -25,6 +42,18 @@ export function App() {
     const match = /^\/s\/([A-Za-z0-9_-]+)/.exec(location.pathname)
     return match?.[1] ?? null
   })
+  const [studyRoute, setStudyRoute] = useState<StudyRoute | null>(() => parseStudyRoute())
+
+  useEffect(() => {
+    const onPopState = () => setStudyRoute(parseStudyRoute())
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  const navigate = (path: string) => {
+    history.pushState(null, '', path)
+    setStudyRoute(parseStudyRoute())
+  }
 
   useEffect(() => {
     if (shareSlug) return
@@ -71,7 +100,15 @@ export function App() {
         {status === 'anonymous' && <LoginPage />}
         {status === 'authed' && (
           <Suspense fallback={<PageFallback />}>
-            <AppShell />
+            {studyRoute ? (
+              <EnglishStudyView
+                noteId={studyRoute.noteId}
+                day={studyRoute.day}
+                onNavigate={navigate}
+              />
+            ) : (
+              <AppShell />
+            )}
           </Suspense>
         )}
       </ErrorBoundary>
