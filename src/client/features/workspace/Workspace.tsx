@@ -1,12 +1,12 @@
 import { APP_SHORTCUTS } from '../../lib/shortcuts';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { EditorView } from '@codemirror/view';
-import { ArrowLeft, Columns2, Download, Eye, FileCode, FileDown, FileText, FolderClosed, Hash, History, Link as LinkIcon, ListTree, MoreHorizontal, PanelRightClose, Pencil, Plus, Share2, Star, X, } from 'lucide-react';
+import { ArrowLeft, Columns2, Download, Eye, FileCode, FileDown, FileText, FolderClosed, Hash, History, Link as LinkIcon, ListTree, MoreHorizontal, PanelRightClose, Pencil, Plus, Share2, Sparkles, Star, X, } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { api } from '../../lib/api';
 import { readingMinutes } from '@shared/markdown-utils';
 import { LIMITS } from '@shared/constants';
-import type { EditorLayout } from '@shared/types';
+import type { EditorLayout, SuggestedTag } from '@shared/types';
 import { fullTime } from '../../lib/time';
 import { useBreakpoint, useRelativeTime } from '../../lib/hooks';
 import { prettyCombo } from '../../lib/hotkeys';
@@ -23,6 +23,7 @@ import { Outline } from '../preview/Outline';
 import { SplitResizer } from '../shell/Resizer';
 import { EditorToolbar } from './EditorToolbar';
 import { BacklinksPanel } from './BacklinksPanel';
+import { RelatedNotesPanel } from './RelatedNotesPanel';
 import { SaveIndicator } from '../shell/SaveIndicator';
 import type { Heading } from '../../lib/markdown/renderer';
 import { useUi, type WorkspacePane } from '../../store/ui';
@@ -227,6 +228,37 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
             state.editContent(noteId, `${source.slice(0, at)}${replacement}${source.slice(at + placeholder.length)}`);
         },
     }), [note?.id, toast]);
+    const [suggestedTags, setSuggestedTags] = useState<SuggestedTag[]>([]);
+    const [suggestingTags, setSuggestingTags] = useState(false);
+    useEffect(() => {
+        setSuggestedTags([]);
+        setSuggestingTags(false);
+    }, [note?.id]);
+    const requestTagSuggestions = useCallback(async () => {
+        if (!note || suggestingTags)
+            return;
+        setSuggestingTags(true);
+        try {
+            const res = await api.notes.suggestTags(note.id, { title: note.title, content });
+            setSuggestedTags(res.tags);
+            if (res.tags.length === 0)
+                toast({ title: t('workspace.no_tag_suggestions') });
+        }
+        catch {
+            toast({ title: t('workspace.tag_suggestions_failed'), tone: 'danger' });
+        }
+        finally {
+            setSuggestingTags(false);
+        }
+    }, [note, content, suggestingTags, toast]);
+    const applySuggestedTag = useCallback((tagName: string) => {
+        if (!note)
+            return;
+        const suffix = content.endsWith('\n') || !content ? `#${tagName}` : `\n\n#${tagName}`;
+        editContent(note.id, `${content}${suffix}`);
+        setSuggestedTags((prev) => prev.filter((item) => item.name.toLowerCase() !== tagName.toLowerCase()));
+    }, [note, content, editContent]);
+
     const onChange = useCallback((next: string) => {
         if (!note)
             return;
@@ -509,7 +541,20 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
         {!showPreview && outlineVisible && <Outline headings={headings} onSelect={jumpToHeading}/>}
       </div>
 
+      {paneActive && note.deletedAt === null && <RelatedNotesPanel noteId={note.id}/>}
       {backlinksOpen && paneActive && <BacklinksPanel noteId={note.id}/>}
+
+      {suggestedTags.length > 0 && (<div data-tag-suggestions className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-base)] px-3 py-1.5 text-[11.5px]">
+          <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--text-quaternary)]">
+            <Sparkles size={11}/>{t("workspace.suggest_tags")}
+          </span>
+          {suggestedTags.map((item) => (<button key={item.name} type="button" onClick={() => applySuggestedTag(item.name)} className="inline-flex items-center gap-0.5 rounded-[var(--r-sm)] border border-[var(--border-subtle)] bg-[var(--bg-editor)] px-1.5 py-0.5 text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]">
+              <Hash size={10}/><span>{item.name}</span>
+            </button>))}
+          <button type="button" aria-label={t("common.close")} onClick={() => setSuggestedTags([])} className="ml-auto rounded p-0.5 text-[var(--text-quaternary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+            <X size={12}/>
+          </button>
+        </div>)}
 
       <Menu anchor={moreButtonRef} open={moreMenuOpen} onClose={() => setMoreMenuOpen(false)} items={grouped ? groupedItems : mobileItems} align="end" width={220}/>
       {isMobile && (<Drawer open={mobileOutlineOpen} onClose={() => setMobileOutlineOpen(false)} side="right" width={320} title={t("common.outline")}>
@@ -534,6 +579,12 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
                 <Hash size={9} className="shrink-0" style={{ color: tagColors.get(name) ?? undefined }}/><span className="truncate">{name}</span>
               </button>))}
           </span>)}
+        {note.deletedAt === null && (<Tooltip label={suggestingTags ? t("workspace.suggesting_tags") : t("workspace.suggest_tags")} side="top">
+            <button type="button" disabled={suggestingTags} onClick={() => void requestTagSuggestions()} aria-label={t("workspace.suggest_tags")} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] disabled:opacity-50">
+              <Sparkles size={10} className="shrink-0"/>
+              <span className="hidden sm:inline">{suggestingTags ? t("workspace.suggesting_tags") : t("workspace.suggest_tags")}</span>
+            </button>
+          </Tooltip>)}
         <span className="flex-1"/>
         <span className={cn('hidden', grouped ? '2xl:inline' : 'lg:inline')}>{t("common.created")}{fullTime(note.createdAt)}</span>
       </footer>
