@@ -8,7 +8,7 @@ import { buildNoteDerivedStatements, LINK_TARGET_SUBQUERY } from '../db/writes'
 import type { Env } from '../env'
 import { sha256Hex } from '../lib/encoding'
 import { ApiError } from '../lib/errors'
-import { isValidId, newId } from '../lib/id'
+import { deterministicId, isValidId, newId } from '../lib/id'
 import { broadcastUserCursor } from '../lib/notify'
 import { assertContentSize } from '../lib/request'
 import { embedTextUnchanged, enqueueNoteIndex } from './ai-search'
@@ -53,45 +53,223 @@ export async function createMcpNote(
       assertContentSize(content)
       const title = resolveTitle(input.title ?? deriveTitle(content))
       const folderId = await resolveFolderId(context.env.DB, context.userId, input.folderId ?? null)
-      const now = Date.now()
-      const excerpt = deriveExcerpt(content)
-      const { words, chars } = countText(content)
-      const hash = await sha256Hex(content)
       const collision = await context.env.DB.prepare(`SELECT user_id FROM notes WHERE id = ?1`)
         .bind(id)
         .first<{ user_id: string }>()
       if (collision) throw ApiError.conflict('This note id is already in use')
-
-      const insert = context.env.DB.prepare(
-        `INSERT INTO notes (id, user_id, folder_id, title, content, excerpt, rev, word_count, char_count,
-           is_pinned, is_starred, is_archived, position, content_hash, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, 0, 0, 0, ?9, ?10, ?11, ?11)`,
-      ).bind(id, context.userId, folderId, title, content, excerpt, words, chars, now, hash, now)
-      const derived = buildNoteDerivedStatements({
-        db: context.env.DB,
-        userId: context.userId,
-        noteId: id,
-        title,
-        content,
-        ftsEnabled: context.ftsEnabled,
-        expectedRev: 1,
-        expectedContentHash: hash,
-        expectedTitle: title,
-        expectedUpdatedAt: now,
-      }).statements
-      const change = context.env.DB.prepare(
-        `INSERT INTO changes (user_id, entity, entity_id, op, at)
-         SELECT ?1, 'note', ?2, 'upsert', ?3
-          WHERE EXISTS (SELECT 1 FROM notes
-            WHERE id = ?2 AND user_id = ?1 AND rev = 1 AND content_hash = ?4)`,
-      ).bind(context.userId, id, now, hash)
-      await context.env.DB.batch([insert, ...derived, change])
-      const note = await loadNote(context.env.DB, context.userId, id)
-      await enqueueNoteIndex(context.env.DB, context.userId, id, 'embed')
-      await afterMutation(context)
-      return note
+      return insertNewNote(context, { id, folderId, title, content })
     },
   })
+}
+
+export type UpsertMcpNoteAction = 'created' | 'updated' | 'unchanged'
+
+export interface UpsertMcpNoteResult {
+  note: Note
+  action: UpsertMcpNoteAction
+  folderId: string | null
+}
+
+export async function upsertMcpNote(
+  context: McpWriteContext,
+  input: {
+    operationId: string
+    noteId?: string
+    syncKey?: string
+    title?: string
+    content: string
+    folderId?: string | null
+    folderPath?: string | null
+  },
+): Promise<UpsertMcpNoteResult> {
+  if (input.noteId !== undefined && !isValidId(input.noteId)) {
+    throw ApiError.badRequest('note_id must be a valid Inkstone note id')
+  }
+  return runIdempotent({
+    db: context.env.DB,
+    userId: context.userId,
+    operationId: input.operationId,
+    tool: 'upsert_note',
+    request: input,
+    execute: async () => {
+      assertContentSize(input.content)
+      const title = resolveTitle(input.title ?? deriveTitle(input.content))
+      const hash = await sha256Hex(input.content)
+      const folderId = input.folderPath
+        ? await ensureFolderPath(context, input.folderPath)
+        : await resolveFolderId(context.env.DB, context.userId, input.folderId ?? null)
+
+      const targetId = input.noteId
+        ?? (input.syncKey
+          ? await deterministicId(`note:${context.userId}:${input.syncKey.trim().toLowerCase()}`)
+          : await deterministicId(`note:${context.userId}:${folderId ?? 'root'}:${title.toLowerCase()}`))
+
+      const byId = await context.env.DB.prepare(
+        `SELECT ${NOTE_COLUMNS_FULL} FROM notes n WHERE n.id = ?1 AND n.user_id = ?2`,
+      ).bind(targetId, context.userId).first<NoteRow>()
+
+      if (byId) {
+        let activeRow = byId
+        if (activeRow.deleted_at !== null) {
+          const restoredAt = Math.max(Date.now(), activeRow.updated_at + 1)
+          const nextRev = activeRow.rev + 1
+          await context.env.DB.prepare(
+            `UPDATE notes SET deleted_at = NULL, updated_at = ?1, rev = ?2
+              WHERE id = ?3 AND user_id = ?4 AND rev = ?5 AND deleted_at IS NOT NULL`,
+          ).bind(restoredAt, nextRev, activeRow.id, context.userId, activeRow.rev).run()
+          activeRow = await loadOwnedNoteRow(context.env.DB, context.userId, activeRow.id)
+        }
+        if (
+          activeRow.content_hash === hash
+          && activeRow.title === title
+          && activeRow.folder_id === folderId
+        ) {
+          return { note: toNote(activeRow), action: 'unchanged' as const, folderId }
+        }
+        const updated = await patchNote(context, activeRow, { title, content: input.content, folderId })
+        return { note: updated, action: 'updated' as const, folderId }
+      }
+
+      const collision = await context.env.DB.prepare(`SELECT user_id FROM notes WHERE id = ?1`)
+        .bind(targetId)
+        .first<{ user_id: string }>()
+      if (collision) throw ApiError.conflict('This note id is already in use')
+
+      const byTitle = await context.env.DB.prepare(
+        `SELECT ${NOTE_COLUMNS_FULL} FROM notes n
+          WHERE n.user_id = ?1 AND n.folder_id IS ?2 AND lower(n.title) = lower(?3) AND n.deleted_at IS NULL
+          ORDER BY n.updated_at DESC LIMIT 1`,
+      ).bind(context.userId, folderId, title).first<NoteRow>()
+
+      if (byTitle) {
+        if (
+          byTitle.content_hash === hash
+          && byTitle.title === title
+          && byTitle.folder_id === folderId
+        ) {
+          return { note: toNote(byTitle), action: 'unchanged' as const, folderId }
+        }
+        const updated = await patchNote(context, byTitle, { title, content: input.content, folderId })
+        return { note: updated, action: 'updated' as const, folderId }
+      }
+
+      const note = await insertNewNote(context, {
+        id: targetId,
+        folderId,
+        title,
+        content: input.content,
+      })
+      return { note, action: 'created' as const, folderId }
+    },
+  })
+}
+
+async function insertNewNote(
+  context: McpWriteContext,
+  input: { id: string; folderId: string | null; title: string; content: string },
+): Promise<Note> {
+  const now = Date.now()
+  const excerpt = deriveExcerpt(input.content)
+  const { words, chars } = countText(input.content)
+  const hash = await sha256Hex(input.content)
+  const insert = context.env.DB.prepare(
+    `INSERT INTO notes (id, user_id, folder_id, title, content, excerpt, rev, word_count, char_count,
+       is_pinned, is_starred, is_archived, position, content_hash, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, 0, 0, 0, ?9, ?10, ?11, ?11)`,
+  ).bind(
+    input.id,
+    context.userId,
+    input.folderId,
+    input.title,
+    input.content,
+    excerpt,
+    words,
+    chars,
+    now,
+    hash,
+    now,
+  )
+  const derived = buildNoteDerivedStatements({
+    db: context.env.DB,
+    userId: context.userId,
+    noteId: input.id,
+    title: input.title,
+    content: input.content,
+    ftsEnabled: context.ftsEnabled,
+    expectedRev: 1,
+    expectedContentHash: hash,
+    expectedTitle: input.title,
+    expectedUpdatedAt: now,
+  }).statements
+  const change = context.env.DB.prepare(
+    `INSERT INTO changes (user_id, entity, entity_id, op, at)
+     SELECT ?1, 'note', ?2, 'upsert', ?3
+      WHERE EXISTS (SELECT 1 FROM notes
+        WHERE id = ?2 AND user_id = ?1 AND rev = 1 AND content_hash = ?4)`,
+  ).bind(context.userId, input.id, now, hash)
+  await context.env.DB.batch([insert, ...derived, change])
+  const note = await loadNote(context.env.DB, context.userId, input.id)
+  await enqueueNoteIndex(context.env.DB, context.userId, input.id, 'embed')
+  await afterMutation(context)
+  return note
+}
+
+export async function ensureFolderPath(
+  context: McpWriteContext,
+  folderPath: string,
+): Promise<string | null> {
+  const segments = folderPath
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter(Boolean)
+  if (!segments.length) return null
+  if (segments.length > LIMITS.folderDepthMax) {
+    throw ApiError.badRequest(`Folder nesting cannot exceed ${LIMITS.folderDepthMax} levels`)
+  }
+
+  let parentId: string | null = null
+  for (const name of segments) {
+    if (name.length > LIMITS.folderNameMaxLength) {
+      throw ApiError.badRequest('Folder name is too long')
+    }
+    const existing: { id: string } | null = await context.env.DB.prepare(
+      `SELECT id FROM folders
+        WHERE user_id = ?1 AND parent_id IS ?2 AND lower(name) = lower(?3) AND deleted_at IS NULL
+        LIMIT 1`,
+    ).bind(context.userId, parentId, name).first<{ id: string }>()
+    if (existing) {
+      parentId = existing.id
+      continue
+    }
+
+    const id = newId()
+    const now = Date.now()
+    const inserted = await context.env.DB.prepare(
+      `INSERT INTO folders (id, user_id, parent_id, name, icon, color, position, created_at, updated_at)
+       SELECT ?1, ?2, ?3, ?4, NULL, NULL,
+         COALESCE(MAX(position), 0) + 1000, ?5, ?5 FROM folders
+        WHERE user_id = ?2 AND parent_id IS ?3 AND deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM folders
+            WHERE user_id = ?2 AND parent_id IS ?3 AND lower(name) = lower(?4) AND deleted_at IS NULL)`,
+    ).bind(id, context.userId, parentId, name, now).run()
+
+    if (inserted.meta.changes) {
+      await context.env.DB.prepare(
+        `INSERT INTO changes (user_id, entity, entity_id, op, at) VALUES (?1, 'folder', ?2, 'upsert', ?3)`,
+      ).bind(context.userId, id, now).run()
+      await afterMutation(context)
+      parentId = id
+    } else {
+      const winner: { id: string } | null = await context.env.DB.prepare(
+        `SELECT id FROM folders
+          WHERE user_id = ?1 AND parent_id IS ?2 AND lower(name) = lower(?3) AND deleted_at IS NULL
+          LIMIT 1`,
+      ).bind(context.userId, parentId, name).first<{ id: string }>()
+      if (!winner) throw ApiError.conflict('Failed to resolve target folder')
+      parentId = winner.id
+    }
+  }
+  return parentId
 }
 
 export async function editMcpNote(

@@ -114,7 +114,8 @@ export const requireClientHeader = createMiddleware<AppBindings>(async (c, next)
     // Shortcut-friendly capture/distill/query/lint endpoints authenticate via Bearer ink_ token
     const pathname = new URL(c.req.url).pathname
     if (pathname.startsWith('/api/capture') || pathname.startsWith('/api/distill')
-        || pathname.startsWith('/api/query') || pathname.startsWith('/api/lint')) {
+        || pathname.startsWith('/api/query') || pathname.startsWith('/api/lint')
+        || pathname.startsWith('/api/journal/sync')) {
       await next()
       return
     }

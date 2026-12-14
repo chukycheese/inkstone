@@ -47,6 +47,7 @@ import {
   organizeMcpNote,
   restoreMcpNote,
   trashMcpNote,
+  upsertMcpNote,
   type McpWriteContext,
 } from './writes'
 
@@ -292,6 +293,41 @@ export function createInkstoneMcpServer(options: InkstoneMcpServerOptions): McpS
       }),
       options.origin,
     )),
+  )
+
+  server.registerTool(
+    'upsert_note',
+    {
+      title: 'Upsert note',
+      description: 'Idempotently create or update a Markdown note by note_id, sync_key, or folder/title, creating missing target folders when folder_path is given.',
+      inputSchema: z.object({
+        operation_id: operationId,
+        note_id: noteId.optional(),
+        sync_key: z.string().trim().min(1).max(256).optional(),
+        title: z.string().max(512).optional(),
+        content: z.string().max(2_100_000),
+        folder_id: noteId.nullable().optional(),
+        folder_path: z.string().trim().min(1).max(256).optional(),
+      }),
+      outputSchema: generalOutputSchema,
+      annotations: writeAnnotations(true),
+    },
+    async (input, ctx) => writeTool(ctx, options, MCP_SCOPES.write, async () => {
+      const result = await upsertMcpNote(writes, {
+        operationId: input.operation_id,
+        noteId: input.note_id,
+        syncKey: input.sync_key,
+        title: input.title,
+        content: input.content,
+        folderId: input.folder_id,
+        folderPath: input.folder_path,
+      })
+      return {
+        ...noteResult(result.note, options.origin),
+        action: result.action,
+        folder_id: result.folderId,
+      }
+    }),
   )
 
   server.registerTool(
