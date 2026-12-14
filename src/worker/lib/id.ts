@@ -46,3 +46,10 @@ const ID_RE = /^[0-9a-hjkmnp-tv-z]{26}$/
 export function isValidId(id: unknown): id is string {
   return typeof id === 'string' && ID_RE.test(id)
 }
+
+export async function deterministicId(seed: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(seed)))
+  let out = ''
+  for (let i = 0; i < 26; i++) out += ALPHABET[digest[i]! & 31]
+  return out
+}
