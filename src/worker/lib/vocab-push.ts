@@ -1,7 +1,9 @@
+import type { EnglishStudyDocument } from '@shared/types'
 import type { Env } from '../env'
 import { getMeta, setMeta } from '../db/metadata'
 import { tryConsumeAiBudgetCall } from './ai-budget'
 import { hasChatProvider, runChatModel } from './ai-chat'
+import { buildStudyPushPayload, selectStudyDocumentForDay } from './english-study'
 import { sendPushToUser } from '../routes/push'
 import { isSlotDue, parseSlotTime, toKstDayAndMinutes } from './kst-time'
 
@@ -384,7 +386,12 @@ export interface WordPushContent {
 }
 
 /** Builds one 5-word push; deep-links to the note contributing most words. */
-export function buildWordPush(words: VocabWord[], day: string, slotIndex: number): WordPushContent | null {
+export function buildWordPush(
+  words: VocabWord[],
+  day: string,
+  slotIndex: number,
+  studyDoc?: EnglishStudyDocument | null,
+): WordPushContent | null {
   if (words.length === 0) return null
   const label = SLOT_LABELS[slotIndex] ?? SLOT_LABELS[0]!
   const counts = new Map<string, number>()
@@ -403,6 +410,15 @@ export function buildWordPush(words: VocabWord[], day: string, slotIndex: number
     const syn = entry.synonyms && entry.synonyms !== '-' ? ` · ${entry.synonyms}` : ''
     return `${index + 1}. ${entry.word}${ipa}${pos} — ${entry.meaning}${syn}`
   })
+  if (studyDoc) {
+    const preview = studyDoc.question.replace(/\s+/g, ' ').trim().slice(0, 120)
+    return {
+      title: `오늘의 영어 · ${studyDoc.topic} (${label})`,
+      body: `${preview}\n\n${lines.join('\n')}`,
+      noteId: studyDoc.noteId,
+      url: `/study/${studyDoc.noteId}?day=${encodeURIComponent(day)}`,
+    }
+  }
   return {
     title: `오늘의 영어 단어 · ${label}`,
     body: `${day} 기출 ${words.length}단어\n${lines.join('\n')}\n탭하면 단어장에서 예문 보기`,
@@ -499,6 +515,13 @@ async function runVocabPushForUser(
     if (!pool) pool = await loadVocabPoolCached(env.DB, userId)
     return pool
   }
+  let studyDoc: EnglishStudyDocument | null | undefined
+  const getStudyDoc = async (): Promise<EnglishStudyDocument | null> => {
+    if (studyDoc === undefined) {
+      studyDoc = await selectStudyDocumentForDay(env.DB, userId, day)
+    }
+    return studyDoc
+  }
 
   for (let slotIndex = 0; slotIndex < VOCAB_SLOTS_PER_DAY; slotIndex++) {
     const slotMinutes = parseSlotTime(schedule.wordSlots[slotIndex])
@@ -507,7 +530,15 @@ async function runVocabPushForUser(
     const attempt: SlotAttempt = { userId, slotId: `word-${slotIndex}`, day }
     if (await alreadySent(env.DB, attempt)) continue
     try {
-      const sent = await sendWordSlot(env, userId, day, dayIndex, slotIndex, await getPool())
+      const sent = await sendWordSlot(
+        env,
+        userId,
+        day,
+        dayIndex,
+        slotIndex,
+        await getPool(),
+        await getStudyDoc(),
+      )
       await markSent(env.DB, attempt)
       if (sent) {
         result.words++
@@ -523,7 +554,10 @@ async function runVocabPushForUser(
     const attempt: SlotAttempt = { userId, slotId: 'quiz', day }
     if (!(await alreadySent(env.DB, attempt))) {
       try {
-        const sent = await sendQuizSlot(env, userId, day, dayIndex, await getPool())
+        const doc = await getStudyDoc()
+        const sent = doc
+          ? await sendStudySlot(env, userId, day, doc)
+          : await sendQuizSlot(env, userId, day, dayIndex, await getPool())
         // Mark unless the model transiently failed, so an over-budget or
         // unconfigured account still caps at one quiz attempt per day while a
         // flaky model gets retried on the next cron tick inside the window.
@@ -558,12 +592,16 @@ async function sendWordSlot(
   dayIndex: number,
   slotIndex: number,
   pool: VocabWord[],
+  studyDoc?: EnglishStudyDocument | null,
 ): Promise<boolean> {
   if (pool.length === 0) {
+    if (studyDoc) {
+      return (await sendStudySlot(env, userId, day, studyDoc)) === 'sent'
+    }
     console.warn(`[vocab-push] no vocab pool for ${userId} (folder \`10 English\` with 기출 notes) — skipping`)
     return false
   }
-  const content = buildWordPush(selectSlotWords(pool, dayIndex, slotIndex), day, slotIndex)
+  const content = buildWordPush(selectSlotWords(pool, dayIndex, slotIndex), day, slotIndex, studyDoc)
   if (!content) return false
   const delivery = await sendPushToUser(env.DB, env, userId, {
     title: content.title,
@@ -572,6 +610,22 @@ async function sendWordSlot(
     url: content.url,
   })
   return delivery.sent > 0
+}
+
+async function sendStudySlot(
+  env: Env,
+  userId: string,
+  day: string,
+  studyDoc: EnglishStudyDocument,
+): Promise<'sent' | 'skipped'> {
+  const payload = buildStudyPushPayload(studyDoc, day)
+  const delivery = await sendPushToUser(env.DB, env, userId, {
+    title: payload.title,
+    body: payload.body,
+    noteId: payload.noteId,
+    url: payload.url,
+  })
+  return delivery.sent > 0 ? 'sent' : 'skipped'
 }
 
 async function sendQuizSlot(

@@ -359,6 +359,20 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_fts_index_queue_due
      ON fts_index_queue(user_id, created_at, note_id)`,
+
+  `CREATE TABLE IF NOT EXISTS english_study_submissions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    note_id TEXT NOT NULL,
+    study_mode TEXT NOT NULL CHECK (study_mode IN ('weekday', 'weekend')),
+    answer TEXT NOT NULL,
+    word_count INTEGER NOT NULL DEFAULT 0,
+    feedback_json TEXT,
+    graded_at INTEGER,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_english_submissions_user_note
+     ON english_study_submissions(user_id, note_id, created_at DESC)`,
 ]
 
 interface SchemaMigration {
@@ -592,6 +606,24 @@ const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       `CREATE INDEX idx_notes_user_id ON notes(user_id, id, deleted_at, is_archived)`,
     ],
   },
+  {
+    version: 17,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS english_study_submissions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        note_id TEXT NOT NULL,
+        study_mode TEXT NOT NULL CHECK (study_mode IN ('weekday', 'weekend')),
+        answer TEXT NOT NULL,
+        word_count INTEGER NOT NULL DEFAULT 0,
+        feedback_json TEXT,
+        graded_at INTEGER,
+        created_at INTEGER NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_english_submissions_user_note
+         ON english_study_submissions(user_id, note_id, created_at DESC)`,
+    ],
+  },
 ]
 
 const FTS_STATEMENT = `CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -643,6 +675,7 @@ const REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   ai_index_queue: ['user_id', 'note_id', 'kind', 'created_at'],
   push_subscriptions: ['user_id', 'endpoint', 'p256dh', 'auth', 'created_at'],
   fts_index_queue: ['user_id', 'note_id', 'kind', 'created_at'],
+  english_study_submissions: ['id', 'user_id', 'note_id', 'study_mode', 'answer', 'word_count', 'feedback_json', 'graded_at', 'created_at'],
 } as const
 
 const REQUIRED_TABLES = [
@@ -677,6 +710,7 @@ const REQUIRED_TABLES = [
   'ai_index_queue',
   'push_subscriptions',
   'fts_index_queue',
+  'english_study_submissions',
 ] as const
 
 const REQUIRED_INDEXES = [
@@ -724,6 +758,7 @@ const REQUIRED_INDEXES = [
   'idx_ai_index_queue_due',
   'idx_push_subscriptions_user',
   'idx_fts_index_queue_due',
+  'idx_english_submissions_user_note',
 ] as const
 
 

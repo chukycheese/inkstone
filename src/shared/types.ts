@@ -654,3 +654,66 @@ export type ApiErrorCode =
   | 'two_factor_not_enabled'
   | 'two_factor_setup_expired'
   | 'two_factor_unavailable'
+
+export type EnglishStudyMode = 'weekday' | 'weekend'
+
+export interface EnglishStudyDocument {
+  noteId: string
+  title: string
+  topic: string
+  mode: EnglishStudyMode
+  passage: string
+  question: string
+  rubric: string
+  keyExpressions: string[]
+  targetWords: { min: number; max: number }
+  updatedAt: number
+}
+
+export interface EnglishGradingCorrection {
+  original: string
+  revised: string
+  reason: string
+}
+
+export interface EnglishGradingFeedback {
+  overallScore: number
+  summary: string
+  expressionAccuracy: {
+    score: number
+    feedback: string
+    corrections: EnglishGradingCorrection[]
+  }
+  naturalness: {
+    score: number
+    feedback: string
+    suggestions: string[]
+  }
+  improvedExamples: string[]
+  rubricNotes: string
+}
+
+export type EnglishGradingStatus =
+  | 'graded'
+  | 'budget_exceeded'
+  | 'unconfigured'
+  | 'failed'
+  | 'skipped'
+
+export interface EnglishSubmission {
+  id: string
+  noteId: string
+  mode: EnglishStudyMode
+  answer: string
+  wordCount: number
+  feedback: EnglishGradingFeedback | null
+  gradedAt: number | null
+  createdAt: number
+}
+
+export interface EnglishStudyResponse {
+  day: string
+  mode: EnglishStudyMode
+  document: EnglishStudyDocument | null
+  submissions: EnglishSubmission[]
+}

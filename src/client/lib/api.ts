@@ -10,6 +10,11 @@ import type {
   BackupTargetPatchInput,
   Backlink,
   CaptureResponse,
+  EnglishGradingStatus,
+  EnglishStudyDocument,
+  EnglishStudyMode,
+  EnglishStudyResponse,
+  EnglishSubmission,
   Folder,
   GraphResponse,
   ImportResult,
@@ -499,6 +504,32 @@ export const api = {
     triggers: () => request<{ triggers: PushTriggers }>('/api/push/triggers'),
     putTriggers: (body: PushTriggers) =>
       request<{ ok: true; triggers: PushTriggers }>('/api/push/triggers', { method: 'PUT', body }),
+  },
+
+  english: {
+    today: (day?: string, signal?: AbortSignal) =>
+      request<EnglishStudyResponse>(
+        day ? `/api/english/today?day=${encodeURIComponent(day)}` : '/api/english/today',
+        { signal },
+      ),
+    getStudy: (noteId: string, signal?: AbortSignal) =>
+      request<{ document: EnglishStudyDocument; submissions: EnglishSubmission[] }>(
+        `/api/english/study/${encodeURIComponent(noteId)}`,
+        { signal },
+      ),
+    submit: (
+      noteId: string,
+      body: { answer: string; mode: EnglishStudyMode; grade?: boolean },
+    ) =>
+      request<{ submission: EnglishSubmission; gradingStatus: EnglishGradingStatus }>(
+        `/api/english/study/${encodeURIComponent(noteId)}/submissions`,
+        { method: 'POST', body, timeoutMs: 45_000 },
+      ),
+    grade: (submissionId: string) =>
+      request<{ submission: EnglishSubmission; gradingStatus: EnglishGradingStatus }>(
+        `/api/english/submissions/${encodeURIComponent(submissionId)}/grade`,
+        { method: 'POST', timeoutMs: 45_000 },
+      ),
   },
 
   share: {

@@ -18,6 +18,7 @@ import { transferRoutes } from './routes/transfer'
 import { updateRoutes } from './routes/update'
 import { captureRoutes } from './routes/capture'
 import { pushRoutes } from './routes/push'
+import { englishRoutes } from './routes/english'
 import { distillRoutes } from './routes/distill'
 import { queryRoutes } from './routes/query'
 import { lintRoutes } from './routes/lint'
@@ -104,6 +105,7 @@ export function createApp() {
   app.route('/api/mcp', mcpSettingsRoutes)
   app.route('/api/capture', captureRoutes)
   app.route('/api/push', pushRoutes)
+  app.route('/api/english', englishRoutes)
   app.route('/api/distill', distillRoutes)
   app.route('/api/query', queryRoutes)
   app.route('/api/lint', lintRoutes)
