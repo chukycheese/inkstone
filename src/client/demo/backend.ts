@@ -552,7 +552,7 @@ export function createDemoBackend(): DemoBackend {
     const mode = c.req.query('mode') === 'local' ? 'local' : 'global'
     const centerId = c.req.query('center') || null
     const depth = Math.max(1, Math.min(3, Number(c.req.query('depth')) || 1))
-    const limit = Math.max(50, Math.min(600, Number(c.req.query('limit')) || 350))
+    const limit = Math.max(50, Math.min(1000, Number(c.req.query('limit')) || 800))
     const needle = (c.req.query('q') ?? '').trim().toLocaleLowerCase()
     const folderId = c.req.query('folderId') ?? ''
     const tag = (c.req.query('tag') ?? '').trim().toLocaleLowerCase()
