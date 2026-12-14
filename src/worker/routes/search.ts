@@ -20,6 +20,9 @@ import { sharedOwnerIds } from '../db/shared'
 export const searchRoutes = new Hono<AppBindings>()
 
 const GRAPH_EDGE_CANDIDATE_LIMIT = 10_000
+export const GRAPH_DEFAULT_LIMIT = 800
+export const GRAPH_MAX_LIMIT = 1000
+export const GRAPH_CHUNK_SIZE = 80
 
 
 export const FTS_MAX_LIMIT = 50
@@ -519,7 +522,7 @@ searchRoutes.get('/graph', requireAuth, async (c) => {
   const rawCenter = (c.req.query('center') ?? '').trim()
   const centerId = rawCenter && isValidId(rawCenter) ? rawCenter : null
   const depth = clampInt(c.req.query('depth'), 1, 3, 1)
-  const limit = clampInt(c.req.query('limit'), 50, 600, 350)
+  const limit = clampInt(c.req.query('limit'), 50, GRAPH_MAX_LIMIT, GRAPH_DEFAULT_LIMIT)
   const query = (c.req.query('q') ?? '').trim()
   const rawFolderId = (c.req.query('folderId') ?? '').trim()
   const folderId = rawFolderId && isValidId(rawFolderId) ? rawFolderId : ''
@@ -543,8 +546,8 @@ searchRoutes.get('/graph', requireAuth, async (c) => {
     throw new ApiError(400, 'bad_request', 'A center note is required for the local graph')
   }
 
-  const filters: string[] = ['n.user_id = ?', 'n.deleted_at IS NULL', 'n.is_archived = 0']
-  const filterBinds: unknown[] = [userId]
+  const filters: string[] = [noteAccessSql('n', '?'), 'n.deleted_at IS NULL', 'n.is_archived = 0']
+  const filterBinds: unknown[] = [userId, userId]
   if (query) {
     filters.push(`n.title LIKE ? ESCAPE '\\' COLLATE NOCASE`)
     filterBinds.push(`%${escapeLike(query)}%`)
@@ -575,70 +578,66 @@ searchRoutes.get('/graph', requireAuth, async (c) => {
     folder_id: string | null
     folder_name: string | null
     folder_color: string | null
-    degree: number
-    in_degree: number
-    out_degree: number
   }
-  const degreeSelect = `
-    (SELECT COUNT(*) FROM (
-      SELECT target_key FROM links ld WHERE ld.source_note_id = n.id
-        AND ld.user_id = ? AND ld.target_note_id IS NOT NULL
-      UNION ALL
-      SELECT target_key FROM links ld WHERE ld.target_note_id = n.id
-        AND ld.user_id = n.user_id AND ld.source_note_id != n.id
-    )) AS degree,
-    (SELECT COUNT(*) FROM links li WHERE li.user_id = ? AND li.target_note_id = n.id) AS in_degree,
-    (SELECT COUNT(*) FROM links lo WHERE lo.user_id = ? AND lo.source_note_id = n.id
-      AND lo.target_note_id IS NOT NULL) AS out_degree`
+  const noteLimit = includeUnresolved ? Math.max(1, limit - 50) : limit
 
   let rows: GraphRow[]
   let totalNodes = 0
   if (mode === 'local') {
     const neighborhood = `WITH RECURSIVE neighborhood(id, depth) AS (
-      SELECT ? AS id, 0 AS depth
+      SELECT n0.id, 0 AS depth
+      FROM notes n0
+      WHERE n0.id = ? AND n0.deleted_at IS NULL AND n0.is_archived = 0 AND ${noteAccessSql('n0', '?')}
       UNION
       SELECT CASE WHEN l.source_note_id = neighborhood.id THEN l.target_note_id ELSE l.source_note_id END,
         neighborhood.depth + 1
       FROM neighborhood
-      JOIN links l ON l.user_id = ? AND l.target_note_id IS NOT NULL
+      JOIN links l ON l.target_note_id IS NOT NULL
         AND (l.source_note_id = neighborhood.id OR l.target_note_id = neighborhood.id)
       JOIN notes adjacent ON adjacent.id = CASE
         WHEN l.source_note_id = neighborhood.id THEN l.target_note_id ELSE l.source_note_id END
-        AND adjacent.user_id = l.user_id AND adjacent.deleted_at IS NULL AND adjacent.is_archived = 0
+        AND adjacent.deleted_at IS NULL AND adjacent.is_archived = 0
+        AND ${noteAccessSql('adjacent', '?')}
       WHERE neighborhood.depth < ?
     ), nearby AS (SELECT id, MIN(depth) AS depth FROM neighborhood GROUP BY id)`
-    const prefixBinds = [centerId, userId, depth]
+    const prefixBinds = [centerId, userId, userId, userId, userId, depth]
     const result = await c.env.DB.prepare(
       `${neighborhood}
        SELECT n.id, n.title, n.folder_id, f.name AS folder_name, f.color AS folder_color,
-         ${degreeSelect}, nearby.depth
+         nearby.depth
        FROM nearby JOIN notes n ON n.id = nearby.id
-       LEFT JOIN folders f ON f.id = n.folder_id AND f.user_id = n.user_id
+       LEFT JOIN folders f ON f.id = n.folder_id AND f.user_id = n.user_id AND f.deleted_at IS NULL
        WHERE ${filters.join(' AND ')}
-       ORDER BY nearby.depth ASC, degree DESC, n.updated_at DESC, n.id ASC LIMIT ?`,
-    ).bind(...prefixBinds, userId, userId, userId, ...filterBinds, limit + 1).all<GraphRow>()
+       ORDER BY nearby.depth ASC, n.updated_at DESC, n.id ASC LIMIT ?`,
+    ).bind(...prefixBinds, ...filterBinds, noteLimit + 1).all<GraphRow>()
     rows = result.results
-    const count = await c.env.DB.prepare(
-      `${neighborhood} SELECT COUNT(*) AS count FROM nearby JOIN notes n ON n.id = nearby.id
-       WHERE ${filters.join(' AND ')}`,
-    ).bind(...prefixBinds, ...filterBinds).first<{ count: number }>()
-    totalNodes = Number(count?.count ?? rows.length)
+    if (rows.length > noteLimit) {
+      const count = await c.env.DB.prepare(
+        `${neighborhood} SELECT COUNT(*) AS count FROM nearby JOIN notes n ON n.id = nearby.id
+         WHERE ${filters.join(' AND ')}`,
+      ).bind(...prefixBinds, ...filterBinds).first<{ count: number }>()
+      totalNodes = Number(count?.count ?? rows.length)
+    } else {
+      totalNodes = rows.length
+    }
   } else {
     const result = await c.env.DB.prepare(
-      `SELECT n.id, n.title, n.folder_id, f.name AS folder_name, f.color AS folder_color,
-         ${degreeSelect}
-       FROM notes n LEFT JOIN folders f ON f.id = n.folder_id AND f.user_id = n.user_id
+      `SELECT n.id, n.title, n.folder_id, f.name AS folder_name, f.color AS folder_color
+       FROM notes n LEFT JOIN folders f ON f.id = n.folder_id AND f.user_id = n.user_id AND f.deleted_at IS NULL
        WHERE ${filters.join(' AND ')}
-       ORDER BY degree DESC, n.updated_at DESC, n.id ASC LIMIT ?`,
-    ).bind(userId, userId, userId, ...filterBinds, limit + 1).all<GraphRow>()
+       ORDER BY n.updated_at DESC, n.id ASC LIMIT ?`,
+    ).bind(...filterBinds, noteLimit + 1).all<GraphRow>()
     rows = result.results
-    const count = await c.env.DB.prepare(
-      `SELECT COUNT(*) AS count FROM notes n WHERE ${filters.join(' AND ')}`,
-    ).bind(...filterBinds).first<{ count: number }>()
-    totalNodes = Number(count?.count ?? rows.length)
+    if (rows.length > noteLimit) {
+      const count = await c.env.DB.prepare(
+        `SELECT COUNT(*) AS count FROM notes n WHERE ${filters.join(' AND ')}`,
+      ).bind(...filterBinds).first<{ count: number }>()
+      totalNodes = Number(count?.count ?? rows.length)
+    } else {
+      totalNodes = rows.length
+    }
   }
 
-  const noteLimit = includeUnresolved ? Math.max(1, limit - 50) : limit
   let truncated = rows.length > noteLimit || totalNodes > noteLimit
   rows = rows.slice(0, noteLimit)
   const known = new Set(rows.map((row) => row.id))
@@ -646,49 +645,85 @@ searchRoutes.get('/graph', requireAuth, async (c) => {
   const edges: GraphResponse['edges'] = []
   const unresolved = new Map<string, { title: string; sources: Set<string> }>()
   const tagsByNote = new Map<string, Array<{ name: string; color: string | null }>>()
+  const degreeById = new Map<string, number>()
+  const inDegreeById = new Map<string, number>()
+  const outDegreeById = new Map<string, number>()
+
   if (ids.length) {
-    const placeholders = ids.map(() => '?').join(',')
-    const [linkResult, tagResult] = await Promise.all([
-      c.env.DB.prepare(
-        `SELECT source_note_id, target_note_id, target_key, target_title FROM links
-         WHERE user_id = ? AND source_note_id IN (${placeholders})
-           AND (target_note_id IN (${placeholders})${includeUnresolved ? ' OR target_note_id IS NULL' : ''})
-         ORDER BY source_note_id ASC, target_key ASC LIMIT ?`,
-      ).bind(userId, ...ids, ...ids, GRAPH_EDGE_CANDIDATE_LIMIT + 1).all<{
-        source_note_id: string
-        target_note_id: string | null
-        target_key: string
-        target_title: string
-      }>(),
-      c.env.DB.prepare(
-        `SELECT nt.note_id, t.name, t.color FROM note_tags nt
-         JOIN tags t ON t.id = nt.tag_id AND t.user_id = ?
-         WHERE nt.note_id IN (${placeholders}) ORDER BY t.name COLLATE NOCASE ASC`,
-      ).bind(userId, ...ids).all<{ note_id: string; name: string; color: string | null }>(),
-    ])
-    if (linkResult.results.length > GRAPH_EDGE_CANDIDATE_LIMIT) truncated = true
-    const seen = new Set<string>()
-    for (const link of linkResult.results.slice(0, GRAPH_EDGE_CANDIDATE_LIMIT)) {
-      if (link.target_note_id === null) {
-        if (!includeUnresolved || unresolved.size >= 50 && !unresolved.has(link.target_key)) continue
-        const current = unresolved.get(link.target_key) ?? {
-          title: wikiNoteTarget(link.target_title),
-          sources: new Set<string>(),
-        }
-        current.sources.add(link.source_note_id)
-        unresolved.set(link.target_key, current)
-        continue
-      }
-      if (link.source_note_id === link.target_note_id) continue
-      const key = `${link.source_note_id}>${link.target_note_id}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      edges.push({ source: link.source_note_id, target: link.target_note_id })
+    const chunks: string[][] = []
+    for (let index = 0; index < ids.length; index += GRAPH_CHUNK_SIZE) {
+      chunks.push(ids.slice(index, index + GRAPH_CHUNK_SIZE))
     }
-    for (const item of tagResult.results) {
-      const values = tagsByNote.get(item.note_id) ?? []
-      values.push({ name: item.name, color: item.color })
-      tagsByNote.set(item.note_id, values)
+    type LinkRow = {
+      source_note_id: string
+      target_note_id: string | null
+      target_key: string
+      target_title: string
+    }
+    type NoteTagRow = { note_id: string; name: string; color: string | null }
+
+    const [linkPages, tagPages] = await Promise.all([
+      Promise.all(
+        chunks.map((chunk) => {
+          const placeholders = chunk.map(() => '?').join(',')
+          return c.env.DB.prepare(
+            `SELECT source_note_id, target_note_id, target_key, target_title FROM links
+             WHERE source_note_id IN (${placeholders})
+               ${includeUnresolved ? '' : 'AND target_note_id IS NOT NULL'}
+             ORDER BY source_note_id ASC, target_key ASC LIMIT ?`,
+          ).bind(...chunk, GRAPH_EDGE_CANDIDATE_LIMIT + 1).all<LinkRow>()
+        }),
+      ),
+      Promise.all(
+        chunks.map((chunk) => {
+          const placeholders = chunk.map(() => '?').join(',')
+          return c.env.DB.prepare(
+            `SELECT nt.note_id, t.name, t.color FROM note_tags nt
+             JOIN tags t ON t.id = nt.tag_id
+             WHERE nt.note_id IN (${placeholders}) ORDER BY t.name COLLATE NOCASE ASC`,
+          ).bind(...chunk).all<NoteTagRow>()
+        }),
+      ),
+    ])
+
+    const seen = new Set<string>()
+    let candidateCount = 0
+    for (const page of linkPages) {
+      for (const link of page.results) {
+        if (candidateCount >= GRAPH_EDGE_CANDIDATE_LIMIT) {
+          truncated = true
+          break
+        }
+        candidateCount++
+        if (link.target_note_id === null) {
+          if (!includeUnresolved || (unresolved.size >= 50 && !unresolved.has(link.target_key))) continue
+          const current = unresolved.get(link.target_key) ?? {
+            title: wikiNoteTarget(link.target_title),
+            sources: new Set<string>(),
+          }
+          current.sources.add(link.source_note_id)
+          unresolved.set(link.target_key, current)
+          continue
+        }
+        if (link.source_note_id === link.target_note_id) continue
+        if (!known.has(link.target_note_id)) continue
+        const key = `${link.source_note_id}>${link.target_note_id}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        edges.push({ source: link.source_note_id, target: link.target_note_id })
+        outDegreeById.set(link.source_note_id, (outDegreeById.get(link.source_note_id) ?? 0) + 1)
+        inDegreeById.set(link.target_note_id, (inDegreeById.get(link.target_note_id) ?? 0) + 1)
+        degreeById.set(link.source_note_id, (degreeById.get(link.source_note_id) ?? 0) + 1)
+        degreeById.set(link.target_note_id, (degreeById.get(link.target_note_id) ?? 0) + 1)
+      }
+      if (candidateCount >= GRAPH_EDGE_CANDIDATE_LIMIT) break
+    }
+    for (const page of tagPages) {
+      for (const item of page.results) {
+        const values = tagsByNote.get(item.note_id) ?? []
+        values.push({ name: item.name, color: item.color })
+        tagsByNote.set(item.note_id, values)
+      }
     }
   }
 
@@ -696,9 +731,9 @@ searchRoutes.get('/graph', requireAuth, async (c) => {
     id: row.id,
     title: row.title,
     kind: 'note',
-    degree: Number(row.degree),
-    inDegree: Number(row.in_degree),
-    outDegree: Number(row.out_degree),
+    degree: degreeById.get(row.id) ?? 0,
+    inDegree: inDegreeById.get(row.id) ?? 0,
+    outDegree: outDegreeById.get(row.id) ?? 0,
     folderId: row.folder_id,
     folderName: row.folder_name,
     folderColor: row.folder_color,

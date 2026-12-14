@@ -25,6 +25,7 @@ import { Empty, LoadingBlock } from '../../components/feedback'
 import { useNotes } from '../../store/notes'
 import { useUi } from '../../store/ui'
 import { t } from '../../lib/i18n'
+import { prewarmGraphLayout, stepGraphLayout } from './layout'
 
 const PHYSICS_FRAME_LIMIT = 360
 const GRAPH_PREFS_KEY = 'inkstone.graph.preferences.v1'
@@ -205,7 +206,7 @@ export function GraphPanel({ onClose }: { onClose: () => void }) {
     tag: prefs.tag || undefined,
     includeOrphans: prefs.includeOrphans,
     includeUnresolved: prefs.includeUnresolved,
-    limit: 350,
+    limit: 800,
   }), [activeNoteId, prefs.mode, prefs.depth, prefs.folderId, prefs.tag, prefs.includeOrphans, prefs.includeUnresolved, query])
 
   useEffect(() => {
@@ -283,9 +284,17 @@ export function GraphPanel({ onClose }: { onClose: () => void }) {
       const a = byId.get(edge.source), b = byId.get(edge.target)
       return a && b ? [{ a, b }] : []
     })
-    state.frame = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
-      ? PHYSICS_FRAME_LIMIT
-      : 0
+    const reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+    state.frame = reducedMotion ? PHYSICS_FRAME_LIMIT : 0
+    if (!reducedMotion && state.nodes.length > 0) {
+      prewarmGraphLayout(
+        state.nodes,
+        state.edges,
+        { repulsion: prefs.repulsion, linkDistance: prefs.linkDistance },
+        state.nodes.length > 300 ? 40 : 24,
+        32,
+      )
+    }
     const resize = () => {
       const dpr = Math.min(2, devicePixelRatio || 1)
       const rect = canvas.getBoundingClientRect()
@@ -314,69 +323,78 @@ export function GraphPanel({ onClose }: { onClose: () => void }) {
       const rect = canvas.getBoundingClientRect()
       if (state.frame < PHYSICS_FRAME_LIMIT) {
         state.frame++
-        for (let i = 0; i < state.nodes.length; i++) {
-          const a = state.nodes[i]!
-          for (let j = i + 1; j < state.nodes.length; j++) {
-            const b = state.nodes[j]!
-            let dx = b.x - a.x, dy = b.y - a.y
-            let distanceSquared = dx * dx + dy * dy
-            if (distanceSquared < 0.01) {
-              dx = (Math.random() - 0.5) * 0.6
-              dy = (Math.random() - 0.5) * 0.6
-              distanceSquared = 0.36
-            }
-            if (distanceSquared > 120000) continue
-            const distance = Math.sqrt(distanceSquared)
-            const force = prefs.repulsion / distanceSquared
-            const fx = dx / distance * force, fy = dy / distance * force
-            a.vx -= fx; a.vy -= fy; b.vx += fx; b.vy += fy
-          }
-          a.vx -= a.x * 0.0022
-          a.vy -= a.y * 0.0022
-        }
-        for (const edge of state.edges) {
-          const dx = edge.b.x - edge.a.x, dy = edge.b.y - edge.a.y
-          const distance = Math.hypot(dx, dy) || 1
-          const force = (distance - prefs.linkDistance) * 0.008
-          const fx = dx / distance * force, fy = dy / distance * force
-          edge.a.vx += fx; edge.a.vy += fy; edge.b.vx -= fx; edge.b.vy -= fy
-        }
-        let movement = 0
-        for (const node of state.nodes) {
-          if (state.dragging?.node === node) continue
-          node.vx *= 0.86; node.vy *= 0.86
-          const moveX = Math.max(-8, Math.min(8, node.vx))
-          const moveY = Math.max(-8, Math.min(8, node.vy))
-          node.x += moveX; node.y += moveY
-          movement += Math.abs(moveX) + Math.abs(moveY)
-        }
+        const movement = stepGraphLayout(
+          state.nodes,
+          state.edges,
+          { repulsion: prefs.repulsion, linkDistance: prefs.linkDistance },
+          state.dragging?.node ?? null,
+        )
         if (state.frame > 90 && movement < state.nodes.length * 0.01) state.frame = PHYSICS_FRAME_LIMIT
       }
+      const viewMargin = 48 / state.scale
+      const viewMinX = -state.offsetX / state.scale - viewMargin
+      const viewMaxX = (rect.width - state.offsetX) / state.scale + viewMargin
+      const viewMinY = -state.offsetY / state.scale - viewMargin
+      const viewMaxY = (rect.height - state.offsetY) / state.scale + viewMargin
+
       ctx.clearRect(0, 0, rect.width, rect.height)
       ctx.save()
       ctx.translate(state.offsetX, state.offsetY)
       ctx.scale(state.scale, state.scale)
       const emphasizedId = hoverRef.current?.id ?? selectedIdRef.current
       ctx.lineWidth = 1 / state.scale
+
+      const normalEdges: typeof state.edges = []
+      const relatedEdges: typeof state.edges = []
       for (const edge of state.edges) {
-        const related = emphasizedId === edge.a.id || emphasizedId === edge.b.id
-        ctx.strokeStyle = related ? colors.accent : colors.edge
-        ctx.globalAlpha = related ? 0.9 : emphasizedId ? 0.14 : 0.42
-        ctx.beginPath(); ctx.moveTo(edge.a.x, edge.a.y); ctx.lineTo(edge.b.x, edge.b.y); ctx.stroke()
-        if (prefs.arrows) {
-          const angle = Math.atan2(edge.b.y - edge.a.y, edge.b.x - edge.a.x)
-          const x = edge.b.x - Math.cos(angle) * (edge.b.r + 2)
-          const y = edge.b.y - Math.sin(angle) * (edge.b.r + 2)
-          const size = 5 / Math.sqrt(state.scale)
-          ctx.beginPath()
-          ctx.moveTo(x, y)
-          ctx.lineTo(x - Math.cos(angle - Math.PI / 6) * size, y - Math.sin(angle - Math.PI / 6) * size)
-          ctx.lineTo(x - Math.cos(angle + Math.PI / 6) * size, y - Math.sin(angle + Math.PI / 6) * size)
-          ctx.closePath(); ctx.fillStyle = related ? colors.accent : colors.edge; ctx.fill()
+        if (
+          (edge.a.x < viewMinX && edge.b.x < viewMinX) ||
+          (edge.a.x > viewMaxX && edge.b.x > viewMaxX) ||
+          (edge.a.y < viewMinY && edge.b.y < viewMinY) ||
+          (edge.a.y > viewMaxY && edge.b.y > viewMaxY)
+        ) {
+          continue
+        }
+        if (emphasizedId === edge.a.id || emphasizedId === edge.b.id) {
+          relatedEdges.push(edge)
+        } else {
+          normalEdges.push(edge)
         }
       }
+
+      const drawEdgeBatch = (batch: typeof state.edges, strokeStyle: string, alpha: number) => {
+        if (!batch.length) return
+        ctx.strokeStyle = strokeStyle
+        ctx.globalAlpha = alpha
+        ctx.beginPath()
+        for (const edge of batch) {
+          ctx.moveTo(edge.a.x, edge.a.y)
+          ctx.lineTo(edge.b.x, edge.b.y)
+        }
+        ctx.stroke()
+        if (prefs.arrows) {
+          const size = 5 / Math.sqrt(state.scale)
+          ctx.fillStyle = strokeStyle
+          ctx.beginPath()
+          for (const edge of batch) {
+            const angle = Math.atan2(edge.b.y - edge.a.y, edge.b.x - edge.a.x)
+            const x = edge.b.x - Math.cos(angle) * (edge.b.r + 2)
+            const y = edge.b.y - Math.sin(angle) * (edge.b.r + 2)
+            ctx.moveTo(x, y)
+            ctx.lineTo(x - Math.cos(angle - Math.PI / 6) * size, y - Math.sin(angle - Math.PI / 6) * size)
+            ctx.lineTo(x - Math.cos(angle + Math.PI / 6) * size, y - Math.sin(angle + Math.PI / 6) * size)
+            ctx.closePath()
+          }
+          ctx.fill()
+        }
+      }
+
+      drawEdgeBatch(normalEdges, colors.edge, emphasizedId ? 0.14 : 0.42)
+      drawEdgeBatch(relatedEdges, colors.accent, 0.9)
+
       ctx.globalAlpha = 1
       for (const node of state.nodes) {
+        if (node.x < viewMinX || node.x > viewMaxX || node.y < viewMinY || node.y > viewMaxY) continue
         const active = node.id === activeNoteIdRef.current
         const emphasized = node.id === emphasizedId
         ctx.beginPath(); ctx.arc(node.x, node.y, node.r, 0, Math.PI * 2)
@@ -398,9 +416,12 @@ export function GraphPanel({ onClose }: { onClose: () => void }) {
       if (prefs.labels && (state.scale > 0.68 || emphasizedId)) {
         ctx.font = `${11 / state.scale}px ${style.getPropertyValue('--font-ui')}`
         ctx.textAlign = 'center'
+        const denseUnzoomed = state.nodes.length > 250 && state.scale < 1.05
         for (const node of state.nodes) {
+          if (node.x < viewMinX || node.x > viewMaxX || node.y < viewMinY || node.y > viewMaxY) continue
           const emphasized = node.id === emphasizedId
           if (!emphasized && node.degree < 1 && state.scale < 1.1) continue
+          if (denseUnzoomed && !emphasized && node.degree < 2) continue
           ctx.fillStyle = emphasized ? colors.accent : colors.text
           ctx.globalAlpha = emphasized ? 1 : emphasizedId ? 0.26 : 0.72
           const label = node.title.length > 18 ? `${truncateText(node.title, 18)}…` : node.title
