@@ -5,6 +5,7 @@ import type { RelatedNote, SuggestedTag } from '@shared/types'
 import { getMeta, selectQueueUsersRoundRobin, setMeta } from '../db/metadata'
 import { noteAccessSql } from '../db/shared'
 import type { Env } from '../env'
+import { tryConsumeAiBudgetCall } from '../lib/ai-budget'
 import {
   collectExcludedTags,
   escapeLikePattern,
@@ -193,6 +194,7 @@ export async function clearAiIndex(db: D1Database, userId: string): Promise<numb
     db.prepare(`DELETE FROM ai_note_embeddings WHERE user_id = ?1`).bind(userId),
     db.prepare(`DELETE FROM ai_index_queue WHERE user_id = ?1`).bind(userId),
   ])
+  clearAdhocNoteVectorsForUser(userId)
   return row?.n ?? 0
 }
 
@@ -341,9 +343,71 @@ interface SemanticNoteRow {
 
 const semanticCandidateCache = new Map<string, SemanticCandidateEntry>()
 
+const ADHOC_VECTOR_CACHE_MAX_ENTRIES = 32
+
+interface AdhocNoteVectorEntry {
+  text: string
+  vector: Float32Array
+  cachedAt: number
+}
+
+const adhocNoteVectorCache = new Map<string, AdhocNoteVectorEntry>()
+
+function adhocVectorCacheKey(userId: string, noteId: string): string {
+  return `${userId}\u0000${noteId}`
+}
+
+function readAdhocNoteVectorCache(
+  userId: string,
+  noteId: string,
+  text: string,
+  now = Date.now(),
+): Float32Array | null {
+  const key = adhocVectorCacheKey(userId, noteId)
+  const cached = adhocNoteVectorCache.get(key)
+  if (!cached) return null
+  if (now - cached.cachedAt > SEMANTIC_CACHE_IDLE_TTL_MS || cached.text !== text) {
+    adhocNoteVectorCache.delete(key)
+    return null
+  }
+  adhocNoteVectorCache.delete(key)
+  adhocNoteVectorCache.set(key, cached)
+  return cached.vector
+}
+
+function writeAdhocNoteVectorCache(
+  userId: string,
+  noteId: string,
+  text: string,
+  vector: Float32Array,
+  now = Date.now(),
+): void {
+  const key = adhocVectorCacheKey(userId, noteId)
+  adhocNoteVectorCache.delete(key)
+  adhocNoteVectorCache.set(key, { text, vector, cachedAt: now })
+  for (const [entryKey, entry] of adhocNoteVectorCache) {
+    if (entryKey !== key && now - entry.cachedAt > SEMANTIC_CACHE_IDLE_TTL_MS) {
+      adhocNoteVectorCache.delete(entryKey)
+    }
+  }
+  while (adhocNoteVectorCache.size > ADHOC_VECTOR_CACHE_MAX_ENTRIES) {
+    const oldest = adhocNoteVectorCache.keys().next().value
+    if (oldest === undefined) break
+    adhocNoteVectorCache.delete(oldest)
+  }
+}
+
+function clearAdhocNoteVectorsForUser(userId: string): void {
+  const prefix = `${userId}\u0000`
+  for (const key of [...adhocNoteVectorCache.keys()]) {
+    if (key.startsWith(prefix)) adhocNoteVectorCache.delete(key)
+  }
+}
+
 
 export function clearSemanticCandidateCache(): void {
   semanticCandidateCache.clear()
+  adhocNoteVectorCache.clear()
 }
 
 
@@ -741,36 +805,38 @@ export async function findRelatedNotes(
   if (env.AI && await isAiSearchEnabled(db, userId)) {
     try {
       const sourceVector = await loadOrEmbedNoteVector(env.AI, db, userId, note)
-      const entry = await loadSemanticCandidates(db, userId, {})
-      const scored = entry.candidates
-        .filter((candidate) => candidate.id !== note.id)
-        .map((candidate) => ({
-          id: candidate.id,
-          score: cosineSimilarity(sourceVector, candidate.vector),
-        }))
-        .filter((item) => item.score > 0)
-        .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+      if (sourceVector) {
+        const entry = await loadSemanticCandidates(db, userId, {})
+        const scored = entry.candidates
+          .filter((candidate) => candidate.id !== note.id)
+          .map((candidate) => ({
+            id: candidate.id,
+            score: cosineSimilarity(sourceVector, candidate.vector),
+          }))
+          .filter((item) => item.score > 0)
+          .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
 
-      if (scored.length > 0) {
-        const shortlist = scored.slice(0, limit * RELATED_HYDRATE_MULTIPLIER).map((item) => item.id)
-        const hydrated = await hydrateSemanticNotes(db, userId, shortlist, {})
-        const byId = new Map(hydrated.map((row) => [row.id, row]))
-        const related: RelatedNote[] = []
-        for (const item of scored) {
-          if (related.length >= limit) break
-          const row = byId.get(item.id)
-          if (!row || row.id === note.id) continue
-          related.push({
-            id: row.id,
-            title: row.title,
-            excerpt: row.excerpt,
-            updatedAt: row.updated_at,
-            score: Number(item.score.toFixed(4)),
-          })
-        }
-        if (related.length > 0) {
-          related.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
-          return { related, mode: 'semantic' }
+        if (scored.length > 0) {
+          const shortlist = scored.slice(0, limit * RELATED_HYDRATE_MULTIPLIER).map((item) => item.id)
+          const hydrated = await hydrateSemanticNotes(db, userId, shortlist, {})
+          const byId = new Map(hydrated.map((row) => [row.id, row]))
+          const related: RelatedNote[] = []
+          for (const item of scored) {
+            if (related.length >= limit) break
+            const row = byId.get(item.id)
+            if (!row || row.id === note.id) continue
+            related.push({
+              id: row.id,
+              title: row.title,
+              excerpt: row.excerpt,
+              updatedAt: row.updated_at,
+              score: Number(item.score.toFixed(4)),
+            })
+          }
+          if (related.length > 0) {
+            related.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+            return { related, mode: 'semantic' }
+          }
         }
       }
     } catch (error) {
@@ -789,7 +855,7 @@ async function loadOrEmbedNoteVector(
   db: D1Database,
   userId: string,
   note: RelatedNoteInput,
-): Promise<Float32Array> {
+): Promise<Float32Array | null> {
   const existing = await db.prepare(
     `SELECT e.vector FROM ai_note_embeddings e
       WHERE e.note_id = ?1 AND (
@@ -803,7 +869,14 @@ async function loadOrEmbedNoteVector(
   ).bind(note.id, userId).first<{ vector: ArrayBuffer }>()
   if (existing?.vector) return decodeVector(existing.vector)
   const text = `${note.title}\n${note.content}`.slice(0, EMBED_TEXT_MAX_CHARS)
-  return embedText(ai, text)
+  if (!text.trim()) return null
+  const cached = readAdhocNoteVectorCache(userId, note.id, text)
+  if (cached) return cached
+  const budget = await tryConsumeAiBudgetCall(db, userId, 'related-notes')
+  if (!budget.allowed) return null
+  const vector = await embedText(ai, text)
+  writeAdhocNoteVectorCache(userId, note.id, text, vector)
+  return vector
 }
 
 async function findRelatedNotesFallback(

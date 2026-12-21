@@ -75,6 +75,38 @@ async function syncViaApi({ base, token, entries, dryRun, fetchImpl }) {
   return data.results ?? []
 }
 
+function extractMcpErrorMessage(payload, status) {
+  if (typeof payload?.error?.message === 'string' && payload.error.message.trim()) {
+    return payload.error.message.trim()
+  }
+  if (payload?.result?.isError === true) {
+    const content = payload.result.content
+    if (Array.isArray(content)) {
+      for (const item of content) {
+        if (typeof item?.text !== 'string' || !item.text.trim()) continue
+        const raw = item.text.trim()
+        try {
+          const parsed = JSON.parse(raw)
+          if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) {
+            return parsed.error.message.trim()
+          }
+          if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+            return parsed.error.trim()
+          }
+          if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+            return parsed.message.trim()
+          }
+        } catch {
+          return raw
+        }
+        return raw
+      }
+    }
+    return 'MCP tool returned isError'
+  }
+  return `HTTP ${status}`
+}
+
 async function syncEntryViaMcp({ base, token, entry, fetchImpl }) {
   const res = await fetchImpl(`${base}/mcp`, {
     method: 'POST',
@@ -100,19 +132,29 @@ async function syncEntryViaMcp({ base, token, entry, fetchImpl }) {
     }),
   })
   const payload = await res.json().catch(() => null)
-  if (!res.ok || payload?.error) {
-    const msg = payload?.error?.message ?? `HTTP ${res.status}`
+  if (!res.ok || payload?.error || payload?.result?.isError === true) {
+    const msg = extractMcpErrorMessage(payload, res.status)
     throw new Error(`MCP upsert failed for ${entry.relativePath}: ${msg}`)
   }
   const structured = payload?.result?.structuredContent
+  const unwrapped = structured?.data && typeof structured.data === 'object' ? structured.data : structured
+  const noteObj = unwrapped?.note && typeof unwrapped.note === 'object' ? unwrapped.note : null
+  const noteId = typeof unwrapped?.id === 'string' && unwrapped.id.trim()
+    ? unwrapped.id.trim()
+    : typeof noteObj?.id === 'string' && noteObj.id.trim()
+      ? noteObj.id.trim()
+      : ''
+  if (!noteId) {
+    throw new Error(`MCP upsert failed for ${entry.relativePath}: missing structuredContent.id`)
+  }
   return {
     relative_path: entry.relativePath,
     sync_key: entry.syncKey,
     folder_path: entry.folder,
-    title: structured?.title ?? entry.title,
-    note_id: structured?.id ?? '',
-    action: structured?.action ?? 'updated',
-    rev: structured?.rev,
+    title: unwrapped?.title ?? noteObj?.title ?? entry.title,
+    note_id: noteId,
+    action: unwrapped?.action ?? 'updated',
+    rev: unwrapped?.rev ?? noteObj?.rev,
     dry_run: false,
   }
 }
@@ -216,56 +258,61 @@ export async function runJournalSync(options = {}) {
         throw new Error('Missing --token or INKSTONE_API_TOKEN (ink_...)')
       }
 
-      if (transport === 'api') {
-        const batchSize = 25
-        for (let i = 0; i < pending.length; i += batchSize) {
-          const chunk = pending.slice(i, i + batchSize)
-          const synced = await syncViaApi({ base, token, entries: chunk, dryRun, fetchImpl })
-          for (let j = 0; j < synced.length; j++) {
-            const item = synced[j]
-            const source = chunk[j]
+      let stateMutated = false
+      try {
+        if (transport === 'api') {
+          const batchSize = 25
+          for (let i = 0; i < pending.length; i += batchSize) {
+            const chunk = pending.slice(i, i + batchSize)
+            const synced = await syncViaApi({ base, token, entries: chunk, dryRun, fetchImpl })
+            for (let j = 0; j < synced.length; j++) {
+              const item = synced[j]
+              const source = chunk[j]
+              results.push(item)
+              if (item.action === 'created') created++
+              else if (item.action === 'updated') updated++
+              else if (item.action === 'unchanged') unchanged++
+              log(`[${dryRun ? `dry-run:${item.action}` : item.action}] ${item.relative_path ?? source.relativePath} -> ${item.folder_path}/${item.title}`)
+              if (!dryRun && stateFile && source && item.note_id) {
+                nextState[source.relativePath] = {
+                  contentHash: source.contentHash,
+                  syncKey: source.syncKey,
+                  title: source.title,
+                  folder: source.folder,
+                  noteId: item.note_id,
+                  updatedAt: Date.now(),
+                }
+                stateMutated = true
+              }
+            }
+          }
+        } else {
+          for (const entry of pending) {
+            const item = await syncEntryViaMcp({ base, token, entry, fetchImpl })
             results.push(item)
             if (item.action === 'created') created++
             else if (item.action === 'updated') updated++
             else if (item.action === 'unchanged') unchanged++
-            log(`[${dryRun ? `dry-run:${item.action}` : item.action}] ${item.relative_path ?? source.relativePath} -> ${item.folder_path}/${item.title}`)
-            if (!dryRun && stateFile && source) {
-              nextState[source.relativePath] = {
-                contentHash: source.contentHash,
-                syncKey: source.syncKey,
-                title: source.title,
-                folder: source.folder,
+            log(`[${item.action}] ${item.relative_path} -> ${item.folder_path}/${item.title}`)
+            if (stateFile) {
+              nextState[entry.relativePath] = {
+                contentHash: entry.contentHash,
+                syncKey: entry.syncKey,
+                title: entry.title,
+                folder: entry.folder,
                 noteId: item.note_id,
                 updatedAt: Date.now(),
               }
+              stateMutated = true
             }
           }
         }
-      } else {
-        for (const entry of pending) {
-          const item = await syncEntryViaMcp({ base, token, entry, fetchImpl })
-          results.push(item)
-          if (item.action === 'created') created++
-          else if (item.action === 'updated') updated++
-          else if (item.action === 'unchanged') unchanged++
-          log(`[${item.action}] ${item.relative_path} -> ${item.folder_path}/${item.title}`)
-          if (stateFile) {
-            nextState[entry.relativePath] = {
-              contentHash: entry.contentHash,
-              syncKey: entry.syncKey,
-              title: entry.title,
-              folder: entry.folder,
-              noteId: item.note_id,
-              updatedAt: Date.now(),
-            }
-          }
+      } finally {
+        if (!dryRun && stateFile && stateMutated) {
+          saveSyncState(stateFile, nextState)
         }
       }
     }
-  }
-
-  if (!dryRun && stateFile && pending.length > 0) {
-    saveSyncState(stateFile, nextState)
   }
 
   return {

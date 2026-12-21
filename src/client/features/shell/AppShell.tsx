@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from 'react';
-import { Eye, FileText, PanelLeft, PencilLine, UserRound } from 'lucide-react';
+import { FileText, PanelLeft, UserRound } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { registerAll } from '../../lib/hotkeys';
 import { APP_SHORTCUTS } from '../../lib/shortcuts';
@@ -148,7 +148,7 @@ export function AppShell() {
     </div>);
 }
 
-function MobileShell() {
+export function MobileShell() {
     const pane = useUi((s) => s.mobilePane);
     const setPane = useUi((s) => s.setMobilePane);
     const activeNoteId = useUi((s) => s.activeNoteId);
@@ -159,8 +159,6 @@ function MobileShell() {
     }, [activeNoteId, notePane, pane, setPane]);
     const tabs = [
         { id: 'list' as const, icon: <FileText size={19}/>, label: t("common.note") },
-        { id: 'editor' as const, icon: <PencilLine size={19}/>, label: t("common.edit") },
-        { id: 'preview' as const, icon: <Eye size={19}/>, label: t('mobile.view') },
         { id: 'account' as const, icon: <UserRound size={19}/>, label: t('mobile.account') },
     ];
     return (<div className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--bg-base)] pt-[env(safe-area-inset-top)]">
@@ -177,7 +175,7 @@ function MobileShell() {
       </div>
 
       <nav aria-label={t("shell.mobile_navigation")} className="mobile-bottom-nav flex h-[calc(64px+env(safe-area-inset-bottom))] shrink-0 items-stretch justify-around border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] pb-[env(safe-area-inset-bottom)]">
-        {tabs.map((tab) => (<button key={tab.id} type="button" disabled={!activeNoteId && (tab.id === 'editor' || tab.id === 'preview')} aria-current={pane === tab.id ? 'page' : undefined} onClick={() => setPane(tab.id)} className={cn('flex min-w-0 flex-1 items-center justify-center text-[12px] transition-colors disabled:opacity-40', pane === tab.id ? 'text-[var(--accent)]' : 'text-[var(--text-tertiary)]')}>
+        {tabs.map((tab) => (<button key={tab.id} type="button" aria-current={pane === tab.id ? 'page' : undefined} onClick={() => setPane(tab.id)} className={cn('flex min-w-0 flex-1 items-center justify-center text-[12px] transition-colors', pane === tab.id ? 'text-[var(--accent)]' : 'text-[var(--text-tertiary)]')}>
             <span className="mobile-tab-content">{tab.icon}<span>{tab.label}</span></span>
           </button>))}
       </nav>

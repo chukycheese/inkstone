@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, Sparkles } from 'lucide-react'
 import type { RelatedNote } from '@shared/types'
 import { api } from '../../lib/api'
@@ -9,9 +9,13 @@ export function RelatedNotesPanel({ noteId }: { noteId: string }) {
   const [related, setRelated] = useState<RelatedNote[]>([])
   const openNote = useNotes((s) => s.openNote)
   const rev = useNotes((s) => s.notes[noteId]?.rev ?? 0)
-  const cursor = useNotes((s) => s.cursor)
+  const prevNoteIdRef = useRef(noteId)
 
   useEffect(() => {
+    if (prevNoteIdRef.current !== noteId) {
+      prevNoteIdRef.current = noteId
+      setRelated([])
+    }
     const controller = new AbortController()
     let cancelled = false
     api.notes
@@ -26,7 +30,7 @@ export function RelatedNotesPanel({ noteId }: { noteId: string }) {
       cancelled = true
       controller.abort()
     }
-  }, [noteId, rev, cursor])
+  }, [noteId, rev])
 
   if (related.length === 0) return null
 

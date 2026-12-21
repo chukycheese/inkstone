@@ -135,6 +135,7 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
     const isMobile = breakpoint === 'mobile';
     const paneActive = !grouped || pane === 'active' || activeWorkspacePane === pane;
     const mobilePane = useUi((s) => s.mobilePane);
+    const setMobilePane = useUi((s) => s.setMobilePane);
     const layout = isMobile ? (mobilePane === 'preview' ? 'preview' : 'live') : grouped && pane !== 'active'
             ? workspacePaneLayouts[pane]
             : settings.preview.layout;
@@ -182,6 +183,10 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
         return () => observer.disconnect();
     }, [loaded, note?.id]);
     const setEditorLayout = (next: EditorLayout) => {
+        if (isMobile) {
+            setMobilePane(next === 'preview' ? 'preview' : 'editor');
+            return;
+        }
         if (grouped && pane !== 'active') {
             setWorkspacePaneLayout(pane, next);
             return;
@@ -342,7 +347,21 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
     ];
     const mobileItems: MenuItem[] = [
         ...(isMobile ? [
-            { id: 'star', label: note.isStarred ? t("common.remove_from_favorites") : t("navigation.favorites"), checked: note.isStarred, onSelect: () => void patchNote(note.id, { isStarred: !note.isStarred }) },
+            {
+                id: 'layout-live',
+                label: t("workspace.editing_mode"),
+                icon: <Pencil size={13}/>,
+                checked: layout === 'live',
+                onSelect: () => setEditorLayout('live'),
+            },
+            {
+                id: 'layout-preview',
+                label: t("workspace.reading_mode"),
+                icon: <Eye size={13}/>,
+                checked: layout === 'preview',
+                onSelect: () => setEditorLayout('preview'),
+            },
+            { id: 'star', label: note.isStarred ? t("common.remove_from_favorites") : t("navigation.favorites"), separatorBefore: true, checked: note.isStarred, onSelect: () => void patchNote(note.id, { isStarred: !note.isStarred }) },
             { id: 'backlinks', label: t("common.backlinks"), checked: backlinksOpen, onSelect: toggleBacklinks },
         ] : []),
         {
@@ -419,7 +438,6 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
             ref={titleInputRef}
             type="text"
             value={note.title}
-            readOnly={isMobile && mobilePane === 'preview'}
             maxLength={LIMITS.titleMaxLength}
             aria-label={t("workspace.note_title")}
             placeholder={t("common.untitled_note")}
@@ -429,7 +447,7 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
             onKeyDown={(event) => {
                 if (event.key !== 'Enter') return;
                 event.preventDefault();
-                if (view) view.focus();
+                if (view && showEditor) view.focus();
                 else event.currentTarget.blur();
             }}
           />
@@ -475,13 +493,17 @@ export function Workspace({ onMobileBack, pane = 'active', grouped = false, }: {
           <span className="mr-1 hidden xl:inline-flex">
             <SaveIndicator />
           </span>
-          <div className={isMobile ? 'hidden' : 'mr-1'}>
-            <Segmented label={t("workspace.layout")} size="sm" value={layout} onChange={setEditorLayout} options={[
+          {isMobile ? (<Tooltip label={layout === 'preview' ? t("workspace.editing_mode") : t("workspace.reading_mode")}>
+              <IconButton label={layout === 'preview' ? t("workspace.editing_mode") : t("workspace.reading_mode")} size="sm" onClick={() => setEditorLayout(layout === 'preview' ? 'live' : 'preview')}>
+                {layout === 'preview' ? <Pencil size={14}/> : <Eye size={14}/>}
+              </IconButton>
+            </Tooltip>) : (<div className="mr-1">
+              <Segmented label={t("workspace.layout")} size="sm" value={layout} onChange={setEditorLayout} options={[
             { value: 'live', label: <Pencil size={12.5}/>, title: t("workspace.editing_mode") },
             { value: 'split', label: <Columns2 size={12.5}/>, title: t("workspace.split_view") },
             { value: 'preview', label: <Eye size={12.5}/>, title: t("workspace.reading_mode") },
         ]}/>
-          </div>
+            </div>)}
           {!isMobile && <><Tooltip label={note.isStarred ? t("common.remove_from_favorites") : t("navigation.favorites")} combo={APP_SHORTCUTS.star}>
             <IconButton label={note.isStarred ? t("common.remove_from_favorites") : t("navigation.favorites")} size="sm" active={note.isStarred} onClick={() => void patchNote(note.id, { isStarred: !note.isStarred })}>
               <Star size={14} className={note.isStarred ? 'fill-current' : undefined}/>

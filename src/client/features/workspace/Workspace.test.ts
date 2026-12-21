@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mergeSettings, mergeSettingsPatch } from '@shared/constants'
 import type { NoteSummary } from '@shared/types'
 import { initI18n, t } from '../../lib/i18n'
+import { api } from '../../lib/api'
 import { useNotes } from '../../store/notes'
 import { useSession } from '../../store/session'
 import { useUi } from '../../store/ui'
@@ -14,7 +15,8 @@ vi.mock('../../editor/CodeEditor', () => ({
     createElement('div', { 'data-editor-live': String(live) }, value),
 }))
 vi.mock('../preview/Preview', () => ({
-  Preview: () => createElement('div', { 'data-test-preview': true }),
+  Preview: ({ editable = true }: { editable?: boolean }) =>
+    createElement('div', { 'data-test-preview': true, 'data-preview-editable': String(editable) }),
 }))
 
 let root: Root
@@ -34,6 +36,7 @@ beforeEach(async () => {
     addEventListener: vi.fn(), removeEventListener: vi.fn(),
   }))
   await initI18n()
+  vi.spyOn(api.notes, 'related').mockResolvedValue({ related: [], mode: 'fallback' })
   mobile = false
   const previous = useSession.getState()
   restoreSession = () => useSession.setState(previous)
@@ -109,5 +112,57 @@ describe('workspace live rendering toggle', () => {
     await act(() => root.render(createElement(Workspace)))
     expect(container.querySelector('[role="switch"]')).toBeNull()
     expect(container.querySelector('[data-test-preview]')).not.toBeNull()
+  })
+
+  it('keeps inline block editing, title editing, and full-source editor switching accessible on mobile without bottom edit/view tabs', async () => {
+    mobile = true
+    const editTitle = vi.fn((id: string, title: string) => {
+      useNotes.setState((state) => ({
+        notes: { ...state.notes, [id]: { ...state.notes[id]!, title } },
+      }))
+    })
+    useNotes.setState({ editTitle })
+    useUi.setState({ activeNoteId: note.id, mobilePane: 'preview' })
+
+    await act(() => root.render(createElement(Workspace)))
+
+    const previewEl = container.querySelector('[data-test-preview]')
+    expect(previewEl).not.toBeNull()
+    expect(previewEl?.getAttribute('data-preview-editable')).toBe('true')
+
+    const titleInput = container.querySelector<HTMLInputElement>(`input[aria-label="${t('workspace.note_title')}"]`)!
+    expect(titleInput).toBeTruthy()
+    expect(titleInput.readOnly).toBe(false)
+
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(titleInput, 'Renamed on mobile')
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(editTitle).toHaveBeenCalledWith(note.id, 'Renamed on mobile')
+
+    const editModeButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('workspace.editing_mode')}"]`)!
+    expect(editModeButton).toBeTruthy()
+    await act(() => editModeButton.click())
+
+    expect(useUi.getState().mobilePane).toBe('editor')
+    expect(container.querySelector('[data-editor-live="true"]')).not.toBeNull()
+    await act(() => toggle().click())
+    expect(container.querySelector('[data-editor-live="false"]')?.textContent).toContain('**Markdown**')
+
+    const readModeButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('workspace.reading_mode')}"]`)!
+    expect(readModeButton).toBeTruthy()
+    await act(() => readModeButton.click())
+    expect(useUi.getState().mobilePane).toBe('preview')
+    expect(container.querySelector('[data-test-preview]')).not.toBeNull()
+
+    const moreButton = container.querySelector<HTMLButtonElement>(`button[aria-label="${t('common.more_actions')}"]`)!
+    await act(() => moreButton.click())
+    const menuEditItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="menuitemcheckbox"]')].find(
+      (item) => item.textContent?.includes(t('workspace.editing_mode')),
+    )!
+    expect(menuEditItem).toBeTruthy()
+    await act(() => menuEditItem.click())
+    expect(useUi.getState().mobilePane).toBe('editor')
+    expect(container.querySelector('[data-editor-live="false"]')).not.toBeNull()
   })
 })
