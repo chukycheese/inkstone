@@ -24,6 +24,7 @@ interface Call {
 
 interface Route {
   match: RegExp
+  binds?: (binds: unknown[]) => boolean
   rows?: unknown[]
 }
 
@@ -57,7 +58,9 @@ class FakeDb {
 
   private answer(call: Call): unknown[] {
     for (const route of this.routes) {
-      if (route.match.test(call.sql)) return route.rows ?? []
+      if (route.match.test(call.sql) && (!route.binds || route.binds(call.binds))) {
+        return route.rows ?? []
+      }
     }
     return []
   }
@@ -84,8 +87,16 @@ function fakeAi(dominantIndex = 0) {
   }
 }
 
-const ENABLED = { match: /FROM app_meta WHERE key/, rows: [{ value: '1' }] }
-const DISABLED = { match: /FROM app_meta WHERE key/, rows: [{ value: '0' }] }
+const ENABLED: Route = {
+  match: /FROM app_meta WHERE key/,
+  binds: (binds) => String(binds[0] ?? '').startsWith('ai-search-enabled:'),
+  rows: [{ value: '1' }],
+}
+const DISABLED: Route = {
+  match: /FROM app_meta WHERE key/,
+  binds: (binds) => String(binds[0] ?? '').startsWith('ai-search-enabled:'),
+  rows: [{ value: '0' }],
+}
 const VERSION = (version: number) => ({ match: /MAX\(indexed_at\) AS version/, rows: [{ version }] })
 
 beforeEach(() => {
@@ -163,6 +174,49 @@ describe('findRelatedNotes', () => {
     expect(ai.run).toHaveBeenCalledTimes(1)
     expect(res.mode).toBe('semantic')
     expect(res.related.map((n) => n.id)).toEqual(['r1'])
+
+    const cachedRes = await findRelatedNotes(
+      { AI: ai } as never,
+      db as unknown as D1Database,
+      USER,
+      { id: 'src', title: 'Cloudflare Workers', content: 'Vectorize embeddings', tags: [] },
+    )
+    expect(ai.run).toHaveBeenCalledTimes(1)
+    expect(cachedRes.mode).toBe('semantic')
+    expect(cachedRes.related.map((n) => n.id)).toEqual(['r1'])
+  })
+
+  it('skips ad-hoc Workers AI embedding and falls back cleanly when AI budget is exhausted', async () => {
+    const db = new FakeDb([
+      ENABLED,
+      {
+        match: /FROM app_meta WHERE key/,
+        binds: (binds) => String(binds[0] ?? '').startsWith('ai_budget:'),
+        rows: [{ value: '30' }],
+      },
+      {
+        match: /FROM app_meta WHERE key/,
+        binds: (binds) => binds[0] === 'setting:ai_budget_daily_calls',
+        rows: [{ value: '30' }],
+      },
+      { match: /SELECT e\.vector FROM ai_note_embeddings e/, rows: [] },
+      {
+        match: /FROM notes n/,
+        rows: [{ id: 'fb1', title: 'Fallback Workers', excerpt: 'cloudflare workers', updated_at: 200, shared_tags: 1 }],
+      },
+    ])
+
+    const ai = fakeAi(0)
+    const res = await findRelatedNotes(
+      { AI: ai } as never,
+      db as unknown as D1Database,
+      USER,
+      { id: 'unindexed-src', title: 'Cloudflare Workers', content: 'Budget exhausted test', tags: ['workers'] },
+    )
+
+    expect(ai.run).not.toHaveBeenCalled()
+    expect(res.mode).toBe('fallback')
+    expect(res.related.map((n) => n.id)).toEqual(['fb1'])
   })
 
   it('falls back to tag/keyword matching when Workers AI binding is unavailable', async () => {
@@ -417,5 +471,36 @@ describe('notes related & suggest-tags routes', () => {
     expect(body.mode).toBe('fallback')
     expect(body.tags.length).toBeGreaterThan(0)
     expect(body.tags.length).toBeLessThanOrEqual(3)
+  })
+
+  it('consumes AI budget for unindexed related-note lookups and falls back once daily cap is reached', async () => {
+    sqlite.db.prepare(`INSERT INTO app_meta (key, value) VALUES ('ai-search-enabled:user-1', '1')`).run()
+    sqlite.db.prepare(`INSERT INTO app_meta (key, value) VALUES ('setting:ai_budget_daily_calls', '1')`).run()
+
+    seedNote('indexed-peer', USER, 'Workers Vector Guide', 'Cloudflare Workers vector guide', { updatedAt: 400 })
+    sqlite.db.prepare(
+      `INSERT INTO ai_note_embeddings (user_id, note_id, model, vector, indexed_at)
+       VALUES (?, 'indexed-peer', ?, ?, 100)`,
+    ).run(USER, AI_EMBEDDING_MODEL, Buffer.from(vector(0, 1)))
+
+    seedNote('unindexed-a', USER, 'Workers AI Alpha', 'Cloudflare Workers vector alpha', { updatedAt: 500 })
+    seedNote('unindexed-b', USER, 'Workers AI Beta', 'Cloudflare Workers vector beta', { updatedAt: 600 })
+
+    const ai = fakeAi(0)
+    const app = makeApp({ DB: sqlite, AI: ai } as unknown as Env)
+    const ctx = { waitUntil() {}, passThroughOnException() {} }
+
+    const first = await app.request('/api/notes/unindexed-a/related', {}, undefined, ctx)
+    expect(first.status).toBe(200)
+    const firstBody = await first.json() as { related: Array<{ id: string }>; mode: string }
+    expect(firstBody.mode).toBe('semantic')
+    expect(ai.run).toHaveBeenCalledTimes(1)
+
+    const second = await app.request('/api/notes/unindexed-b/related', {}, undefined, ctx)
+    expect(second.status).toBe(200)
+    const secondBody = await second.json() as { related: Array<{ id: string }>; mode: string }
+    expect(ai.run).toHaveBeenCalledTimes(1)
+    expect(secondBody.mode).toBe('fallback')
+    expect(secondBody.related.map((item) => item.id)).toContain('indexed-peer')
   })
 })

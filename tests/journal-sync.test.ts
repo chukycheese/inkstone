@@ -363,4 +363,143 @@ describe('runJournalSync CLI helper + /api/journal/sync', () => {
     expect(mcpFetch).toHaveBeenCalledTimes(1)
     expect(mcpSync.created).toBe(1)
   })
+
+  it('rejects MCP isError and missing structuredContent.id without poisoning sync state, while persisting prior entries', async () => {
+    const journalDir = makeTempDir()
+    const statePath = path.join(journalDir, '.inkstone-sync-state.json')
+    writeFileSync(path.join(journalDir, '2026-12-16.md'), '# Day One\n\nFirst.', 'utf8')
+
+    const isErrorFetch = vi.fn(async () => new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ error: { message: 'MCP writes are disabled in Inkstone settings' } }) }],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ))
+
+    await expect(
+      runJournalSync({
+        dir: journalDir,
+        token: 'ink_test_token',
+        transport: 'mcp',
+        fetchImpl: isErrorFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/MCP upsert failed for 2026-12-16\.md: MCP writes are disabled/)
+    expect(existsSync(statePath)).toBe(false)
+
+    const missingIdFetch = vi.fn(async () => new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          structuredContent: {
+            action: 'updated',
+          },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ))
+
+    await expect(
+      runJournalSync({
+        dir: journalDir,
+        token: 'ink_test_token',
+        transport: 'mcp',
+        fetchImpl: missingIdFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/missing structuredContent\.id/)
+    expect(existsSync(statePath)).toBe(false)
+
+    writeFileSync(path.join(journalDir, '2026-12-17.md'), '# Day Two\n\nSecond.', 'utf8')
+    writeFileSync(path.join(journalDir, '2026-12-18.md'), '# Day Three\n\nThird.', 'utf8')
+
+    let callIndex = 0
+    const partialFailFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      callIndex++
+      const payload = JSON.parse(String(init?.body))
+      if (callIndex === 1) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              structuredContent: {
+                id: 'note0000000000000000000016',
+                title: payload.params.arguments.title,
+                action: 'created',
+                rev: 1,
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'D1 temporary failure' }],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    await expect(
+      runJournalSync({
+        dir: journalDir,
+        token: 'ink_test_token',
+        transport: 'mcp',
+        fetchImpl: partialFailFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/MCP upsert failed for 2026-12-17\.md: D1 temporary failure/)
+
+    expect(partialFailFetch).toHaveBeenCalledTimes(2)
+    expect(existsSync(statePath)).toBe(true)
+    const partialState = JSON.parse(readFileSync(statePath, 'utf8'))
+    expect(Object.keys(partialState)).toEqual(['2026-12-16.md'])
+    expect(partialState['2026-12-16.md'].noteId).toBe('note0000000000000000000016')
+
+    const retryFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body))
+      const syncKey = String(payload.params.arguments.sync_key)
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            structuredContent: {
+              data: {
+                note: {
+                  id: syncKey.endsWith('17') ? 'note0000000000000000000017' : 'note0000000000000000000018',
+                  title: payload.params.arguments.title,
+                  rev: 1,
+                },
+                action: 'created',
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    const retrySync = await runJournalSync({
+      dir: journalDir,
+      token: 'ink_test_token',
+      transport: 'mcp',
+      fetchImpl: retryFetch as unknown as typeof fetch,
+    })
+    expect(retryFetch).toHaveBeenCalledTimes(2)
+    expect(retrySync.skipped).toBe(1)
+    expect(retrySync.created).toBe(2)
+    const finalState = JSON.parse(readFileSync(statePath, 'utf8'))
+    expect(Object.keys(finalState).sort()).toEqual(['2026-12-16.md', '2026-12-17.md', '2026-12-18.md'])
+  })
 })

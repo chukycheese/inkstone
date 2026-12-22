@@ -9,6 +9,7 @@ import { useUi } from '../../store/ui';
 import { Sidebar } from './Sidebar';
 import { groupExplorerNotes } from './ExplorerNote';
 import { MobileLibraryFilters } from '../shell/MobileLibraryFilters';
+import { MobileShell } from '../shell/AppShell';
 import { NoteList } from '../list/NoteList';
 
 const folder: Folder = { id: 'folder', name: 'Project', parentId: null, icon: null, color: null, position: 0, createdAt: 1, updatedAt: 1 };
@@ -194,6 +195,44 @@ describe('mobile navigation sheets', () => {
         await click(button(document.querySelector('[role="dialog"]')!, folder.name));
         expect(useUi.getState()).toMatchObject({ view: 'folder', folderId: folder.id, mobilePane: 'list', activeNoteId: null });
         expect(document.querySelector('[role="dialog"]')).toBeNull();
+    });
+});
+
+describe('mobile bottom navigation', () => {
+    it('renders only top-level list and account destinations without redundant edit or view tabs', async () => {
+        HTMLElement.prototype.scrollIntoView ??= () => {};
+        await import('../workspace/Workspace');
+        useNotes.setState({ contents: { [note.id]: 'Body' } });
+        vi.spyOn(api.notes, 'related').mockResolvedValue({ related: [], mode: 'fallback' });
+
+        await act(async () => {
+            root.render(createElement(MobileShell));
+        });
+
+        const nav = container.querySelector<HTMLElement>('.mobile-bottom-nav')!;
+        expect(nav).toBeTruthy();
+        const navButtons = [...nav.querySelectorAll<HTMLButtonElement>('button')];
+        expect(navButtons.map((item) => item.textContent?.trim())).toEqual([
+            t('common.note'),
+            t('mobile.account'),
+        ]);
+        expect(navButtons.every((item) => !item.disabled)).toBe(true);
+        expect(navButtons[0]?.getAttribute('aria-current')).toBe('page');
+
+        await click(navButtons[1]!);
+        expect(useUi.getState().mobilePane).toBe('account');
+        expect(navButtons[1]?.getAttribute('aria-current')).toBe('page');
+
+        await click(navButtons[0]!);
+        expect(useUi.getState().mobilePane).toBe('list');
+
+        await act(async () => {
+            useUi.getState().setActiveNote(note.id);
+        });
+        expect(useUi.getState().mobilePane).toBe('preview');
+
+        await click(navButtons[0]!);
+        expect(useUi.getState().mobilePane).toBe('list');
     });
 });
 
