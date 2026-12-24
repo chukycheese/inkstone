@@ -2,6 +2,8 @@ name = "inkstone"
 main = "src/worker/index.ts"
 compatibility_date = "2026-05-01"
 compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+workers_dev = true
+routes = [{ pattern = "wiki.chukycheese.dev", custom_domain = true }]
 
 [assets]
 directory = "./dist/client"

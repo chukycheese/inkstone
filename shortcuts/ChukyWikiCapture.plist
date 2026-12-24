@@ -48,7 +48,7 @@
 						<string>{CaptureURL}</string>
 					</dict>
 					<key>WFURL</key>
-					<string>https://inkstone.inkstone.workers.dev/api/capture</string>
+					<string>https://wiki.chukycheese.dev/api/capture</string>
 				</dict>
 			</dict>
 			<dict>
