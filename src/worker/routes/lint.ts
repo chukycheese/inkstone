@@ -3,7 +3,7 @@ import type { AppBindings, Env } from '../env'
 import { ApiError } from '../lib/errors'
 import { JSON_BODY_LIMITS, readJson } from '../lib/request'
 import { getMcpPreferences } from '../mcp/settings'
-import { createMcpNote, type McpWriteContext } from '../mcp/writes'
+import { createMcpNote, ensureFolderPath, type McpWriteContext } from '../mcp/writes'
 import { getMeta, setMeta } from '../db/metadata'
 import { aiBudgetDayUTC, getAiBudgetCap, getAiBudgetUsage } from '../lib/ai-budget'
 import { getSearchBudgetCap, getSearchBudgetUsage, getSyncPollUsage } from '../lib/search-budget'
@@ -21,6 +21,7 @@ const LINT_BROKEN_MIN_CAPTURE_CHARS = 800
 const LINT_DAILY_META_KEY = 'lint:last_cron_day'
 const LINT_REPORT_TITLE_PREFIX = 'LLM Wiki Lint Report'
 const LINT_REPORT_TITLE_LIKE = `${LINT_REPORT_TITLE_PREFIX}%`
+const LINT_LOGS_FOLDER_NAME = '99 Logs'
 
 export interface LintReport {
   generated_at: number
@@ -176,7 +177,7 @@ lintRoutes.post('/', async (c) => {
         operationId: `lint-${Date.now()}-${userId}`,
         title: renderReportTitle(report),
         content: renderReportMarkdown(report),
-        folderId: body.folder_id ?? await findInboxFolderId(c.env.DB, userId),
+        folderId: body.folder_id ?? await ensureLintLogsFolderId(writer),
       })
       const origin = new URL(c.req.url).origin
       saved = { id: note.id, title: note.title, url: `${origin}/n/${note.id}` }
@@ -222,7 +223,7 @@ export async function runWikiLint(
         operationId: `lint-${today}-${user_id}`,
         title: renderReportTitle(report),
         content: renderReportMarkdown(report),
-        folderId: await findInboxFolderId(env.DB, user_id),
+        folderId: await ensureLintLogsFolderId(context),
       })
       reports++
       try {
@@ -302,13 +303,12 @@ function renderReportTitle(report: LintReport): string {
   return `LLM Wiki Lint Report — ${new Date(report.generated_at).toISOString().slice(0, 10)}`
 }
 
-async function findInboxFolderId(db: D1Database, userId: string): Promise<string | null> {
-  const row = await db.prepare(
-    `SELECT id FROM folders
-      WHERE user_id = ?1 AND deleted_at IS NULL AND lower(name) = '00 inbox'
-      ORDER BY position ASC LIMIT 1`,
-  ).bind(userId).first<{ id: string }>()
-  return row?.id ?? null
+// Lint reports are daily snapshots, so they live in their own top-level folder
+// instead of piling up next to fresh captures in `00 Inbox`. Reuse the folder
+// when it already exists; create it on first save through the same find-or-create
+// path MCP folder writes use (case-insensitive name, position after siblings).
+export async function ensureLintLogsFolderId(context: McpWriteContext): Promise<string | null> {
+  return ensureFolderPath(context, LINT_LOGS_FOLDER_NAME)
 }
 
 /**
