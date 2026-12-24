@@ -10,7 +10,7 @@ iOS 공유 시트에서 원탭으로 Inkstone에 저장하는 단축어.
 ## 동작
 1. 공유 시트 입력 (URL/텍스트/사파리 페이지/PDF) 받기
 2. `URL` 액션으로 입력에서 URL을 강제 추출 (`Shortcut Input` → `CaptureURL` 변수)
-3. `POST https://inkstone.inkstone.workers.dev/api/capture` 로 `{url, folderId}` 전송
+3. `POST https://wiki.chukycheese.dev/api/capture` 로 `{url, folderId}` 전송
    - 헤더: `Authorization: Bearer ink_...` (가져오기 시 입력)
    - `folderId: 01m0m5w6n0mgdv2797hcygkpd1` (00 Inbox)
 4. 서버가 `r.jina.ai`로 본문·제목을 자동 enrich (PDF/arXiv/오디오 분기 포함)
@@ -29,7 +29,7 @@ iOS 공유 시트에서 원탭으로 Inkstone에 저장하는 단축어.
 
 ## 검증
 ```bash
-curl -X POST https://inkstone.inkstone.workers.dev/api/capture \
+curl -X POST https://wiki.chukycheese.dev/api/capture \
   -H "Authorization: Bearer ink_..." \
   -H "Content-Type: application/json" \
   -d '{"url":"https://medium.com/...","folderId":"01m0m5w6n0mgdv2797hcygkpd1"}'
