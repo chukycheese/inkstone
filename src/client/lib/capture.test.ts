@@ -19,20 +19,11 @@ vi.mock('./db', () => ({
   publishBroadcast: vi.fn(),
 }))
 
-type SessionStatus = 'loading' | 'anonymous' | 'authed'
-let sessionStatus: SessionStatus = 'authed'
-vi.mock('../store/session', () => ({
-  useSession: Object.assign(
-    (selector: (state: { status: SessionStatus }) => unknown) => selector({ status: sessionStatus }),
-    { getState: () => ({ status: sessionStatus }) },
-  ),
-}))
-
 import { api } from './api'
 import { publishBroadcast } from './db'
 import { initI18n } from './i18n'
 import { useUi } from '../store/ui'
-import { captureFromClipboard, extractUrl, offerClipboardCapture, resetClipboardOfferState } from './capture'
+import { captureFromClipboard, captureText, extractUrl } from './capture'
 
 const captureUrl = vi.mocked(api.capture.url)
 
@@ -47,8 +38,6 @@ function lastToast() {
 
 beforeEach(async () => {
   vi.clearAllMocks()
-  sessionStatus = 'authed'
-  resetClipboardOfferState()
   await initI18n()
 })
 
@@ -80,23 +69,31 @@ describe('extractUrl', () => {
 })
 
 describe('captureFromClipboard', () => {
-  it('warns and skips the API when the clipboard has no URL', async () => {
+  it('asks for manual paste when the clipboard is unreadable', async () => {
+    stubClipboard(() => Promise.reject(new Error('denied')))
+    const outcome = await captureFromClipboard()
+    expect(outcome).toMatchObject({ status: 'needs-manual', reason: 'unavailable' })
+    expect(captureUrl).not.toHaveBeenCalled()
+    expect(useUi.getState().toasts).toHaveLength(0)
+  })
+
+  it('asks for manual paste when the clipboard is empty', async () => {
+    stubClipboard(() => Promise.resolve('  \n '))
+    const outcome = await captureFromClipboard()
+    expect(outcome).toMatchObject({ status: 'needs-manual', reason: 'empty' })
+    expect(captureUrl).not.toHaveBeenCalled()
+    expect(useUi.getState().toasts).toHaveLength(0)
+  })
+
+  it('reports no-url without opening a dialog or toast when there is no link', async () => {
     stubClipboard(() => Promise.resolve('plain text only'))
     const outcome = await captureFromClipboard()
     expect(outcome.status).toBe('no-url')
     expect(captureUrl).not.toHaveBeenCalled()
-    expect(lastToast()?.tone).toBe('warning')
+    expect(useUi.getState().toasts).toHaveLength(0)
   })
 
-  it('warns when the clipboard is unreadable', async () => {
-    stubClipboard(() => Promise.reject(new Error('denied')))
-    const outcome = await captureFromClipboard()
-    expect(outcome.status).toBe('no-clipboard')
-    expect(captureUrl).not.toHaveBeenCalled()
-    expect(lastToast()?.tone).toBe('warning')
-  })
-
-  it('captures the URL, broadcasts a local write, and reports success', async () => {
+  it('one-tap captures the URL, broadcasts a local write, and reports success quietly', async () => {
     stubClipboard(() => Promise.resolve('https://example.com/post/1'))
     captureUrl.mockResolvedValue({
       ok: true,
@@ -108,8 +105,7 @@ describe('captureFromClipboard', () => {
     expect(outcome.status).toBe('captured')
     expect(outcome.noteId).toBe('note-1')
     expect(outcome.noteTitle).toBe('Example')
-    expect(lastToast()?.tone).toBe('success')
-    expect(lastToast()?.action?.label).toBeTruthy()
+    expect(useUi.getState().toasts).toHaveLength(0)
   })
 
   it('reports failures as a danger toast', async () => {
@@ -121,32 +117,22 @@ describe('captureFromClipboard', () => {
   })
 })
 
-describe('offerClipboardCapture', () => {
-  it('shows a tap-to-capture toast with an action when authed', () => {
-    expect(offerClipboardCapture(10_000)).toBe(true)
-    const toast = lastToast()
-    expect(toast?.tone).toBe('default')
-    expect(toast?.action?.label).toBeTruthy()
-  })
-
-  it('stays quiet for anonymous visitors', () => {
-    sessionStatus = 'anonymous'
-    expect(offerClipboardCapture(10_000)).toBe(false)
+describe('captureText', () => {
+  it('captures the first URL from manually pasted text', async () => {
+    captureUrl.mockResolvedValue({
+      ok: true,
+      note: { id: 'note-2', title: 'Manual', url: 'https://app.example.com/n/note-2', rev: 1, folder_id: null },
+    })
+    const outcome = await captureText('Look: https://example.com/manual, thanks')
+    expect(captureUrl).toHaveBeenCalledWith({ url: 'https://example.com/manual' })
+    expect(outcome).toMatchObject({ status: 'captured', noteId: 'note-2', noteTitle: 'Manual' })
     expect(useUi.getState().toasts).toHaveLength(0)
   })
 
-  it('does not re-offer within the minimum gap', () => {
-    expect(offerClipboardCapture(10_000)).toBe(true)
-    expect(offerClipboardCapture(30_000)).toBe(false)
-    expect(useUi.getState().toasts).toHaveLength(1)
-    expect(offerClipboardCapture(100_000)).toBe(true)
-    expect(useUi.getState().toasts).toHaveLength(2)
-  })
-
-  it('backs off for a while after any capture attempt', async () => {
-    stubClipboard(() => Promise.resolve('plain text'))
-    await captureFromClipboard()
-    expect(offerClipboardCapture(Date.now() + 60_000)).toBe(false)
-    expect(offerClipboardCapture(Date.now() + 6 * 60_000)).toBe(true)
+  it('returns no-url for pasted text without a link and skips the API', async () => {
+    const outcome = await captureText('not a link')
+    expect(outcome.status).toBe('no-url')
+    expect(captureUrl).not.toHaveBeenCalled()
+    expect(useUi.getState().toasts).toHaveLength(0)
   })
 })
