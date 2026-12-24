@@ -508,6 +508,15 @@ const allowed = new Map([
     "// line. Only titles that round-trip become links; the rest are flattened.",
     "// These targets are unresolved by definition, so they stay plain text.",
     "/**\n * CKCZ-31: length of the raw-capture body after the `Markdown Content:`\n * marker, computed from SQL `length()`/`instr()` so lint never pulls full\n * note contents (giant table notes included) just to measure them. Off by\n * surrounding whitespace vs the old trimmed measure — display-only.\n */",
+    "// Lint reports are daily snapshots, so they live in their own top-level folder",
+    "// instead of piling up next to fresh captures in `00 Inbox`. Reuse the folder",
+    "// when it already exists; create it on first save through the same find-or-create",
+    "// path MCP folder writes use (case-insensitive name, position after siblings).",
+  ]],
+  ["tests/lint-logs-folder.test.ts", [
+    "// Positioned after the existing top-level siblings (00 Inbox 0, 02 Papers 1000).",
+    "// No report landed in 00 Inbox.",
+    "// Second run on the same UTC day is capped and creates no duplicate.",
   ]],
   ["src/worker/routes/mcp-settings.ts", [
     "// Kick off the first batch immediately; the rest is drained by the cron.",
