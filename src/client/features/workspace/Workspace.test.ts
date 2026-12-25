@@ -165,4 +165,26 @@ describe('workspace live rendering toggle', () => {
     expect(useUi.getState().mobilePane).toBe('editor')
     expect(container.querySelector('[data-editor-live="false"]')).not.toBeNull()
   })
+
+  it.each([false, true])('starts the related notes panel collapsed only on mobile (mobile: %s)', async (isMobile) => {
+    mobile = isMobile
+    vi.spyOn(api.notes, 'related').mockResolvedValue({
+      mode: 'fallback',
+      related: [{ id: 'related-1', title: 'Related note title', excerpt: 'Snippet', updatedAt: 10, score: 0.9 }],
+    })
+
+    await act(() => root.render(createElement(Workspace)))
+
+    const panel = container.querySelector('[data-related-notes]')!
+    expect(panel).not.toBeNull()
+    expect(panel.getAttribute('data-expanded')).toBe(String(!isMobile))
+    const toggleButton = panel.querySelector<HTMLButtonElement>('button[aria-expanded]')!
+    expect(toggleButton.getAttribute('aria-expanded')).toBe(String(!isMobile))
+    if (isMobile) {
+      expect(panel.textContent).not.toContain('Related note title')
+      await act(() => toggleButton.click())
+      expect(panel.getAttribute('data-expanded')).toBe('true')
+      expect(panel.textContent).toContain('Related note title')
+    }
+  })
 })

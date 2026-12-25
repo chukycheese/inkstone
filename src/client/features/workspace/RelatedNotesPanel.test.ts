@@ -34,9 +34,16 @@ const otherNote: NoteSummary = {
 const originalNotes = useNotes.getState()
 let root: Root
 let container: HTMLDivElement
+let mobile = false
 
 beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: !mobile && query.startsWith('(min-width:'),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }))
+  mobile = false
   await initI18n()
   useNotes.setState({
     ...originalNotes,
@@ -112,5 +119,81 @@ describe('RelatedNotesPanel', () => {
     expect(relatedSpy).toHaveBeenCalledTimes(3)
     expect(relatedSpy).toHaveBeenLastCalledWith(otherNote.id, expect.any(AbortSignal))
     expect(container.querySelector('[data-related-notes]')?.textContent).toContain('Related to note-other')
+  })
+
+  it('starts collapsed on mobile and toggles the related notes list open and closed', async () => {
+    mobile = true
+    vi.spyOn(api.notes, 'related').mockResolvedValue({
+      mode: 'fallback',
+      related: [
+        { id: 'rel-1', title: 'Related to note-active', excerpt: 'Snippet', updatedAt: 100, score: 0.8 },
+        { id: 'rel-2', title: 'Second related note', excerpt: 'More', updatedAt: 90, score: 0.7 },
+      ],
+    })
+
+    await act(async () => {
+      root.render(createElement(RelatedNotesPanel, { noteId: activeNote.id }))
+    })
+
+    const panel = container.querySelector('[data-related-notes]')!
+    expect(panel.getAttribute('data-expanded')).toBe('false')
+    const toggleButton = panel.querySelector<HTMLButtonElement>('button[aria-expanded]')!
+    expect(toggleButton).toBeTruthy()
+    expect(toggleButton.getAttribute('aria-expanded')).toBe('false')
+    expect(toggleButton.textContent).toContain('Related notes')
+    expect(toggleButton.textContent).toContain('· 2')
+    expect(toggleButton.getAttribute('aria-controls')).toBeNull()
+    expect(panel.textContent).not.toContain('Related to note-active')
+
+    await act(async () => {
+      toggleButton.click()
+    })
+    expect(toggleButton.getAttribute('aria-expanded')).toBe('true')
+    expect(panel.getAttribute('data-expanded')).toBe('true')
+    const listId = toggleButton.getAttribute('aria-controls')!
+    expect(listId).toBeTruthy()
+    expect(container.querySelector(`[id="${listId}"]`)?.textContent).toContain('Related to note-active')
+    expect(container.querySelector(`[id="${listId}"]`)?.textContent).toContain('Second related note')
+
+    await act(async () => {
+      toggleButton.click()
+    })
+    expect(toggleButton.getAttribute('aria-expanded')).toBe('false')
+    expect(toggleButton.getAttribute('aria-controls')).toBeNull()
+    expect(container.querySelector(`[id="${listId}"]`)).toBeNull()
+  })
+
+  it('starts expanded on desktop, collapses on toggle, and resets to the viewport default when the note changes', async () => {
+    const relatedSpy = vi.spyOn(api.notes, 'related').mockResolvedValue({
+      mode: 'fallback',
+      related: [{ id: 'rel-1', title: 'Related to note-active', excerpt: 'Snippet', updatedAt: 100, score: 0.8 }],
+    })
+
+    await act(async () => {
+      root.render(createElement(RelatedNotesPanel, { noteId: activeNote.id }))
+    })
+    const toggleButton = container.querySelector<HTMLButtonElement>('button[aria-expanded]')!
+    expect(toggleButton.getAttribute('aria-expanded')).toBe('true')
+    expect(container.querySelector('[data-related-notes]')?.textContent).toContain('Related to note-active')
+
+    await act(async () => {
+      toggleButton.click()
+    })
+    expect(toggleButton.getAttribute('aria-expanded')).toBe('false')
+
+    await act(async () => {
+      root.render(createElement(RelatedNotesPanel, { noteId: otherNote.id }))
+    })
+    expect(relatedSpy).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('[data-related-notes]')?.getAttribute('data-expanded')).toBe('true')
+  })
+
+  it('renders nothing when there are no related notes', async () => {
+    vi.spyOn(api.notes, 'related').mockResolvedValue({ mode: 'fallback', related: [] })
+
+    await act(async () => {
+      root.render(createElement(RelatedNotesPanel, { noteId: activeNote.id }))
+    })
+    expect(container.querySelector('[data-related-notes]')).toBeNull()
   })
 })
