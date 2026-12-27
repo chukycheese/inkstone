@@ -29,6 +29,8 @@ LLM Wiki는 지식베이스(KB)를 **계층**, **오퍼레이션**, **규율**�
 | `> status: distilled` | 아래(body의 시작 부분)에 `## Wiki` 정제 섹션이 있음 |
 | `> status: answer` | query 오퍼레이션이 생성한 합성 답변 노트 |
 | `> status: lint` | lint 오퍼레이션이 생성한 건강검진 보고서 |
+| `> status: deprecated` | 폐기된 노트 — 지식이 다른 노트로 대체됨 (아래 폐기·대체 규율 참고) |
+| `> superseded_by: [[노트명]]` | `status: deprecated` 노트의 대체 대상. 기존 `[[wikilink]]` 규칙을 따름 |
 | `> trust: unverified` | 기본 신뢰 등급. 검증되지 않음 (마커가 없는 노트도 unverified로 간주) |
 | `> trust: machine-confirmed` | 기계 검증 — 테스트·스크립트·크론 등 코드가 내용을 확인함 |
 | `> trust: human-reviewed` | 사람이 직접 읽고 확인함 |
@@ -53,6 +55,25 @@ LLM Wiki는 지식베이스(KB)를 **계층**, **오퍼레이션**, **규율**�
   `## Wiki` 블록은 `> trust: unverified`부터 다시 기록된다. 재검증 후 등급을 다시 올린다.
 - lint가 이 규율을 집계한다: 등급별 노트 수(마커 없는 노트는 unverified, lint 보고서 자체는 제외)와
   오래된 검증 노트 목록(`verified_at < updated_at`, 최대 15건 샘플 + 전체 건수).
+
+### 폐기·대체 규율 (Issue #31)
+
+- 노트의 지식이 다른 노트로 대체되면 원본을 **삭제하거나 덮어쓰지 않고** 마커만 바꿔 이력을 보존한다:
+  본문 선두(`## Wiki` 블록 또는 선두 ~15줄)에 `> status: deprecated`를 추가하고,
+  `> superseded_by: [[대체 노트명]]`으로 대체 대상을 기록한다. `> status: distilled` 등 기존 마커와
+  함께 남겨도 되며(deprecated 판정은 별도), 본문과 대체 이력은 그대로 둔다.
+- `superseded_by`의 대상은 위키링크(`[[노트명]]`)로만 해석된다. `[[대상|별명]]`은 `|` 앞의 대상을,
+  `[[대상#개요]]`는 `#` 앞의 노트명을 사용한다(기존 위키링크 해석 규칙과 동일). 대괄호 없는 값은
+  대상으로 인정하지 않는다. 값에 위키링크가 여러 개면 첫 번째를 대상으로 삼는다.
+- **재-distill 제외**: `status: deprecated` 노트는 distill(수동·크론·refresh 모두) 후보에서 제외된다.
+  폐기 노트의 본문은 절대 재작성되지 않는다.
+- **조회 안내**: MCP `read_note`/`get_note_context`는 deprecated 노트를 읽으면
+  `deprecated: true`와 `superseded_by` 필드를 함께 돌려줘, AI 에이전트가 폐기된 지식을 현행으로
+  오인하지 않게 한다(현행 노트 응답에는 이 필드가 아예 없다).
+- lint가 이 규율을 점검한다(SQL/경량 파싱, LLM 미사용): deprecated 전체 건수, **깨진 대체 대상**
+  (대상 제목의 노트가 존재하지 않음), **자기 자신 대체**(A → A), **순환 대체 체인**(A → B → A),
+  **다단계 대체 체인**(A → B → C, 최종 현행 노트 힌트 포함). 대상 매칭은 위키링크와 동일하게
+  대소문자·공백을 무시한다.
 
 ## 3. 폴더 규칙
 
@@ -90,8 +111,8 @@ LLM Wiki는 지식베이스(KB)를 **계층**, **오퍼레이션**, **규율**�
 
 ### lint — 건강검진
 - `POST /api/lint` `{dry_run?, save?, folder_id?}`: 미처리 raw 캡처, broken 본문,
-  고아 노트(위키링크 없음), 미해결 위키링크, 신뢰 등급·오래된 검증(stale) 노트를
-  SQL/경량 파싱으로 집계한다 (LLM 미사용).
+  고아 노트(위키링크 없음), 미해결 위키링크, 신뢰 등급·오래된 검증(stale) 노트, 폐기·대체 체인
+  (deprecated/깨진 superseded_by/순환·다단계 체인)을 SQL/경량 파싱으로 집계한다 (LLM 미사용).
 - 매시간 크론이 일일 1회 보고서 노트(`> status: lint`)를 `99 Logs`에 생성한다.
   `save: true`로 저장할 때도 같으며, `folder_id`를 지정하면 그 폴더를 우선한다.
   `99 Logs` 폴더가 없으면 자동으로 만들고, 이미 있으면 재사용한다.

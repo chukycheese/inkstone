@@ -3,6 +3,7 @@ import {
   DISTILL_SOURCE_MARKER,
   pendingDistillLength,
   renderReportMarkdown,
+  scanDeprecated,
   scanTrust,
   type LintReport,
 } from './lint'
@@ -44,6 +45,7 @@ function reportWith(orphans: Array<{ note_id: string; title: string; updated_at:
     trust: { human_reviewed: 0, machine_confirmed: 0, unverified: 0, reports_excluded: 0 },
     trust_stale: [],
     trust_stale_total: 0,
+    deprecated: { total: 0, broken: [], self_loops: [], cycles: [], chains: [] },
     ai_budget: { day: '2026-11-19', used: 0, cap: 30, remaining: 30 },
     search_budget: { day: '2026-11-19', used: 0, cap: 500, remaining: 500 },
     sync_polls: { day: '2026-11-19', count: 0 },
@@ -187,5 +189,152 @@ describe('scanTrust (issue #30)', () => {
     expect(summary.machine_confirmed).toBe(20)
     expect(staleTotal).toBe(20)
     expect(stale).toHaveLength(15)
+  })
+})
+
+// Minimal D1 stand-in for scanDeprecated: the title scan and the deprecated
+// candidate scan (recognisable by its substr/instr prefilter) are answered
+// from two canned row lists.
+function createDeprecatedDb(
+  titles: Array<{ id: string; title: string }>,
+  candidates: Array<{ id: string; title: string; head: string }>,
+) {
+  const db = {
+    prepare(sql: string) {
+      const rows = sql.includes('substr(content') ? candidates : titles
+      const stmt = {
+        bind() {
+          return stmt
+        },
+        async all() {
+          return { results: rows }
+        },
+      }
+      return stmt
+    },
+  }
+  return db as unknown as D1Database
+}
+
+const deprecatedHead = (target: string | null) =>
+  target
+    ? `## Wiki\n\n> status: distilled\n> status: deprecated\n> superseded_by: [[${target}]]`
+    : '## Wiki\n\n> status: distilled\n> status: deprecated'
+
+describe('scanDeprecated (issue #31)', () => {
+  const titles = (names: string[]) => names.map((title, i) => ({ id: `n${i}`, title }))
+
+  it('counts deprecated notes and leaves healthy replacements alone', async () => {
+    const db = createDeprecatedDb(titles(['Old note', 'New note']), [
+      { id: 'n0', title: 'Old note', head: deprecatedHead('New note') },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary).toEqual({ total: 1, broken: [], self_loops: [], cycles: [], chains: [] })
+  })
+
+  it('flags broken targets whose title no note carries', async () => {
+    const db = createDeprecatedDb(titles(['Old note']), [
+      { id: 'n0', title: 'Old note', head: deprecatedHead('Missing note') },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary.total).toBe(1)
+    expect(summary.broken).toEqual([{ note_id: 'n0', title: 'Old note', target: 'Missing note' }])
+  })
+
+  it('matches targets case- and space-insensitively like wikilinks do', async () => {
+    const db = createDeprecatedDb(titles(['Semantic Layer']), [
+      { id: 'n0', title: 'Old note', head: deprecatedHead('semantic  layer') },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary.broken).toEqual([])
+    expect(summary.total).toBe(1)
+  })
+
+  it('flags a note that names itself as its own replacement', async () => {
+    const db = createDeprecatedDb(titles(['Loop note']), [
+      { id: 'n0', title: 'Loop note', head: deprecatedHead('loop NOTE') },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary.self_loops).toEqual([{ note_id: 'n0', title: 'Loop note', target: 'loop NOTE' }])
+    expect(summary.broken).toEqual([])
+    expect(summary.cycles).toEqual([])
+  })
+
+  it('detects a two-note cycle once, from either end', async () => {
+    const db = createDeprecatedDb(titles(['A', 'B']), [
+      { id: 'n0', title: 'A', head: deprecatedHead('B') },
+      { id: 'n1', title: 'B', head: deprecatedHead('A') },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary.total).toBe(2)
+    expect(summary.cycles).toEqual([{ nodes: ['A', 'B'] }])
+    expect(summary.chains).toEqual([])
+  })
+
+  it('reports a multi-hop chain from its head with the current note last', async () => {
+    const db = createDeprecatedDb(titles(['A', 'B', 'C']), [
+      { id: 'n0', title: 'A', head: deprecatedHead('B') },
+      { id: 'n1', title: 'B', head: deprecatedHead('C') },
+      { id: 'n2', title: 'C', head: '> status: distilled' },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary.total).toBe(2)
+    expect(summary.chains).toEqual([{ note_id: 'n0', title: 'A', path: ['A', 'B', 'C'] }])
+    expect(summary.cycles).toEqual([])
+  })
+
+  it('stops a chain at a deprecated note without a target and never flags single hops', async () => {
+    const db = createDeprecatedDb(titles(['A', 'B', 'C']), [
+      { id: 'n0', title: 'A', head: deprecatedHead('B') },
+      { id: 'n1', title: 'B', head: deprecatedHead('C') },
+      { id: 'n2', title: 'C', head: deprecatedHead(null) },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary.chains).toEqual([{ note_id: 'n0', title: 'A', path: ['A', 'B', 'C'] }])
+  })
+
+  it('does not count fenced marker documentation as deprecated', async () => {
+    const db = createDeprecatedDb(titles(['Docs']), [
+      { id: 'n0', title: 'Docs', head: '# 마커 규율\n\n```markdown\n> status: deprecated\n> superseded_by: [[A]]\n```' },
+    ])
+    const summary = await scanDeprecated(db, 'u1')
+    expect(summary.total).toBe(0)
+    expect(summary.broken).toEqual([])
+  })
+})
+
+describe('renderReportMarkdown deprecated section (issue #31)', () => {
+  it('renders the total even when nothing else is wrong', () => {
+    const report = reportWith([])
+    report.deprecated = { total: 2, broken: [], self_loops: [], cycles: [], chains: [] }
+    const markdown = renderReportMarkdown(report)
+    expect(markdown).toContain('## 폐기·대체 체인 (deprecated) — 2건')
+  })
+
+  it('lists broken targets, self loops, cycles and chains with hints', () => {
+    const report = reportWith([])
+    report.deprecated = {
+      total: 4,
+      broken: [{ note_id: 'n1', title: 'Old note', target: 'Missing note' }],
+      self_loops: [{ note_id: 'n2', title: 'Loop note', target: 'Loop note' }],
+      cycles: [{ nodes: ['A', 'B'] }],
+      chains: [{ note_id: 'n3', title: 'Chain head', path: ['Chain head', 'Middle', 'Current note'] }],
+    }
+    const markdown = renderReportMarkdown(report)
+    expect(markdown).toContain('### 깨진 대체 대상 (superseded_by) — 1건')
+    expect(markdown).toContain('- [[Old note]] → 대상 없음: Missing note')
+    expect(markdown).not.toContain('[[Missing note]]')
+    expect(markdown).toContain('### 자기 자신 대체 — 1건')
+    expect(markdown).toContain('- [[Loop note]] → 자기 자신')
+    expect(markdown).toContain('### 순환 대체 체인 — 1건')
+    expect(markdown).toContain('- [[A]] → [[B]] → [[A]]')
+    expect(markdown).toContain('### 다단계 대체 체인 — 1건')
+    expect(markdown).toContain('- [[Chain head]] → [[Middle]] → [[Current note]] (최종 현행: [[Current note]])')
+  })
+
+  it('keeps the section quiet when there are no deprecated notes', () => {
+    const markdown = renderReportMarkdown(reportWith([]))
+    expect(markdown).toContain('## 폐기·대체 체인 (deprecated) — 0건')
+    expect(markdown).not.toContain('### 깨진 대체 대상')
   })
 })

@@ -18,6 +18,7 @@ export const lintRoutes = new Hono<AppBindings>()
 
 export const DISTILL_MARKER = '> status: distilled'
 export const DISTILL_SOURCE_MARKER = 'Markdown Content:'
+const DEPRECATED_MARKER = '> status: deprecated'
 const LINT_BROKEN_MIN_CAPTURE_CHARS = 800
 const LINT_DAILY_META_KEY = 'lint:last_cron_day'
 const LINT_REPORT_TITLE_PREFIX = 'LLM Wiki Lint Report'
@@ -42,6 +43,34 @@ export interface StaleVerification {
   updated_at: number
 }
 
+/** One deprecated note whose `superseded_by` points somewhere problematic. */
+export interface DeprecatedLinkIssue {
+  note_id: string
+  title: string
+  /** Raw `superseded_by` target title as written in the marker. */
+  target: string
+}
+
+/** A replacement cycle, e.g. A → B → A; `nodes` are the titles in the loop. */
+export interface DeprecatedCycle {
+  nodes: string[]
+}
+
+/** A multi-hop replacement chain, e.g. A → B → C; the last node is current. */
+export interface DeprecatedChain {
+  note_id: string
+  title: string
+  path: string[]
+}
+
+export interface DeprecatedSummary {
+  total: number
+  broken: DeprecatedLinkIssue[]
+  self_loops: DeprecatedLinkIssue[]
+  cycles: DeprecatedCycle[]
+  chains: DeprecatedChain[]
+}
+
 export interface LintReport {
   generated_at: number
   total_notes: number
@@ -56,6 +85,7 @@ export interface LintReport {
   trust: TrustSummary
   trust_stale: StaleVerification[]
   trust_stale_total: number
+  deprecated: DeprecatedSummary
   ai_budget: { day: string; used: number; cap: number; remaining: number }
   search_budget: { day: string; used: number; cap: number; remaining: number }
   sync_polls: { day: string; count: number }
@@ -118,13 +148,14 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     ).bind(userId, LINT_REPORT_TITLE_LIKE).all<{ title: string; n: number }>(),
   ])
 
-  const [budgetUsed, budgetCap, searchUsed, searchCap, syncPolls, trust] = await Promise.all([
+  const [budgetUsed, budgetCap, searchUsed, searchCap, syncPolls, trust, deprecated] = await Promise.all([
     getAiBudgetUsage(db, userId, day),
     getAiBudgetCap(db),
     getSearchBudgetUsage(db, userId, day),
     getSearchBudgetCap(db),
     getSyncPollUsage(db, userId, day),
     scanTrust(db, userId),
+    scanDeprecated(db, userId),
   ])
 
   return {
@@ -159,6 +190,7 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     trust: trust.summary,
     trust_stale: trust.stale,
     trust_stale_total: trust.staleTotal,
+    deprecated,
     ai_budget: {
       day,
       used: budgetUsed,
@@ -172,6 +204,147 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
       remaining: Math.max(0, searchCap - searchUsed),
     },
     sync_polls: { day, count: syncPolls },
+  }
+}
+
+// Upper bound on deprecated notes analysed per lint run. A curated wiki keeps
+// a handful; the cap just stops one pathological account from turning the
+// report (and the cycle walk) into an unbounded job. `total` counts only the
+// scanned rows, so beyond it the number reads low — same bounded-scan
+// compromise the trust sample makes.
+const DEPRECATED_SCAN_LIMIT = 200
+
+interface DeprecatedScanRow {
+  id: string
+  title: string
+  head: string
+}
+
+interface ChainNode {
+  id: string
+  title: string
+  deprecated: boolean
+  /** `normalizeLinkKey` of the superseded_by target; null when none/parseable-failed. */
+  targetKey: string | null
+  /** Raw target title as written, for report display. */
+  target: string | null
+}
+
+/**
+ * Deprecation-chain audit for the lint report (issue #31): counts
+ * `> status: deprecated` notes and checks every `> superseded_by` target with
+ * plain SQL + the shared wiki-markers parser — no LLM. Finds broken targets
+ * (no note carries that title), self-replacements, cycles (A → B → A) and
+ * multi-hop chains (A → B → C, reported from the chain head with the final
+ * note as the current-node hint). The SQL `instr` prefilter keeps the common
+ * zero-deprecated wiki at one cheap title scan; the parser still confirms each
+ * row so fenced marker examples never count.
+ */
+export async function scanDeprecated(db: D1Database, userId: string): Promise<DeprecatedSummary> {
+  const [titles, candidates] = await Promise.all([
+    db.prepare(
+      `SELECT id, title FROM notes WHERE user_id = ?1 AND deleted_at IS NULL`,
+    ).bind(userId).all<{ id: string; title: string }>(),
+    db.prepare(
+      `SELECT id, title, substr(content, 1, ?2) AS head FROM notes
+        WHERE user_id = ?1 AND deleted_at IS NULL
+          AND title NOT LIKE ?3
+          AND instr(substr(content, 1, ?2), ?4) > 0
+        ORDER BY updated_at DESC LIMIT ?5`,
+    ).bind(userId, TRUST_HEAD_CHARS, LINT_REPORT_TITLE_LIKE, DEPRECATED_MARKER, DEPRECATED_SCAN_LIMIT)
+      .all<DeprecatedScanRow>(),
+  ])
+
+  // Every note becomes a potential chain node keyed by its normalized title;
+  // deprecated candidates are overlaid with their superseded_by edge below.
+  const nodes = new Map<string, ChainNode>()
+  for (const row of titles.results) {
+    const key = normalizeLinkKey(row.title)
+    if (key && !nodes.has(key)) nodes.set(key, { id: row.id, title: row.title, deprecated: false, targetKey: null, target: null })
+  }
+
+  const summary: DeprecatedSummary = { total: 0, broken: [], self_loops: [], cycles: [], chains: [] }
+  for (const row of candidates.results) {
+    const markers = parseWikiMarkers(row.head)
+    if (!markers.deprecated) continue
+    summary.total++
+    const selfKey = normalizeLinkKey(row.title)
+    const node = nodes.get(selfKey)
+    const target = markers.supersededBy
+    if (!target) continue
+    if (node) {
+      node.deprecated = true
+      node.target = target
+      node.targetKey = normalizeLinkKey(target)
+    }
+    if (!selfKey || normalizeLinkKey(target) === selfKey) {
+      summary.self_loops.push({ note_id: row.id, title: row.title, target })
+      continue
+    }
+    if (!nodes.has(normalizeLinkKey(target))) {
+      summary.broken.push({ note_id: row.id, title: row.title, target })
+    }
+  }
+
+  walkChains(nodes, summary)
+  return summary
+}
+
+/**
+ * Walks the superseded_by graph of confirmed deprecated notes. Cycle walks run
+ * from every node and are deduplicated by their node set; chain walks start
+ * only at chain heads (nodes nobody points at) so A → B → C is reported once,
+ * from A, not again as B → C. Chains are flagged from two hops up and end at
+ * the first note that is either current (not deprecated) or has no further
+ * target — that last node is the "final current note" hint.
+ */
+function walkChains(nodes: Map<string, ChainNode>, summary: DeprecatedSummary): void {
+  const startKey = (node: ChainNode): string => normalizeLinkKey(node.title)
+  const targeted = new Set<string>()
+  for (const node of nodes.values()) {
+    if (node.deprecated && node.targetKey && nodes.has(node.targetKey)) targeted.add(node.targetKey)
+  }
+
+  const cycleSeen = new Set<string>()
+  for (const node of nodes.values()) {
+    if (!node.deprecated || !node.targetKey) continue
+    if (node.targetKey === startKey(node) || !nodes.has(node.targetKey)) continue
+
+    const path: ChainNode[] = [node]
+    const seen = new Set<string>([startKey(node)])
+    let end: 'normal' | 'cycle' | 'broken' = 'normal'
+    let current = node
+    for (;;) {
+      const next = current.targetKey ? nodes.get(current.targetKey) : undefined
+      if (!next) {
+        end = current.targetKey ? 'broken' : 'normal'
+        break
+      }
+      const nextKey = startKey(next)
+      if (nextKey === startKey(current) || seen.has(nextKey)) {
+        end = 'cycle'
+        break
+      }
+      path.push(next)
+      seen.add(nextKey)
+      if (next.deprecated && next.targetKey && next.targetKey !== nextKey) {
+        current = next
+        continue
+      }
+      break
+    }
+
+    if (end === 'cycle') {
+      const signature = [...seen].sort().join('\n')
+      if (!cycleSeen.has(signature)) {
+        cycleSeen.add(signature)
+        summary.cycles.push({ nodes: path.map((n) => n.title) })
+      }
+      continue
+    }
+    if (end === 'normal' && path.length >= 3 && !targeted.has(startKey(node))) {
+      summary.chains.push({ note_id: node.id, title: node.title, path: path.map((n) => n.title) })
+    }
   }
 }
 
@@ -378,6 +551,28 @@ export function renderReportMarkdown(report: LintReport): string {
   lines.push('', `## 오래된 검증 (verified_at < updated_at) — ${report.trust_stale_total}건`)
   if (report.trust_stale.length) {
     lines.push('', ...report.trust_stale.map((n) => `- ${reportLink(n.title)} — verified_at ${n.verified_at}`))
+  }
+
+  const dep = report.deprecated
+  lines.push('', `## 폐기·대체 체인 (deprecated) — ${dep.total}건`)
+  lines.push(`- deprecated 노트는 재-distill 대상에서 제외되며, 대체 노트로 안내됩니다.`)
+  if (dep.broken.length) {
+    // Broken targets have no note behind them, so they stay plain text like
+    // the unresolved-link backlog above.
+    lines.push('', `### 깨진 대체 대상 (superseded_by) — ${dep.broken.length}건`)
+    lines.push('', ...dep.broken.map((n) => `- ${reportLink(n.title)} → 대상 없음: ${oneLine(n.target)}`))
+  }
+  if (dep.self_loops.length) {
+    lines.push('', `### 자기 자신 대체 — ${dep.self_loops.length}건`)
+    lines.push('', ...dep.self_loops.map((n) => `- ${reportLink(n.title)} → 자기 자신`))
+  }
+  if (dep.cycles.length) {
+    lines.push('', `### 순환 대체 체인 — ${dep.cycles.length}건`)
+    lines.push('', ...dep.cycles.map((c) => `- ${c.nodes.map((t) => reportLink(t)).join(' → ')} → ${c.nodes[0] ? reportLink(c.nodes[0]) : ''}`))
+  }
+  if (dep.chains.length) {
+    lines.push('', `### 다단계 대체 체인 — ${dep.chains.length}건`)
+    lines.push('', ...dep.chains.map((c) => `- ${c.path.map((t) => reportLink(t)).join(' → ')} (최종 현행: ${c.path.at(-1) ? reportLink(c.path.at(-1)!) : ''})`))
   }
 
   lines.push('', `## AI 예산 사용량 (Workers AI, ${report.ai_budget.day} UTC)`)
