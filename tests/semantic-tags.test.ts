@@ -201,8 +201,8 @@ describe('findRelatedNotes', () => {
       },
       { match: /SELECT e\.vector FROM ai_note_embeddings e/, rows: [] },
       {
-        match: /FROM notes n/,
-        rows: [{ id: 'fb1', title: 'Fallback Workers', excerpt: 'cloudflare workers', updated_at: 200, shared_tags: 1 }],
+        match: /notes_fts MATCH/,
+        rows: [{ id: 'fb1', title: 'Fallback Workers', excerpt: 'cloudflare workers', updated_at: 200, shared_tags: 0 }],
       },
     ])
 
@@ -222,9 +222,15 @@ describe('findRelatedNotes', () => {
   it('falls back to tag/keyword matching when Workers AI binding is unavailable', async () => {
     const db = new FakeDb([
       {
-        match: /FROM notes n/,
+        match: /WITH matched_tags/,
         rows: [
           { id: 'k1', title: 'Workers AI Guide', excerpt: 'semantic search', updated_at: 500, shared_tags: 1 },
+        ],
+      },
+      {
+        match: /notes_fts MATCH/,
+        rows: [
+          { id: 'k1', title: 'Workers AI Guide', excerpt: 'semantic search', updated_at: 500, shared_tags: 0 },
           { id: 'k2', title: 'Other', excerpt: 'workers', updated_at: 400, shared_tags: 0 },
         ],
       },
@@ -239,12 +245,18 @@ describe('findRelatedNotes', () => {
 
     expect(res.mode).toBe('fallback')
     expect(res.related.map((n) => n.id)).toEqual(['k1', 'k2'])
-    const query = db.queriesFor(/FROM notes n/)[0]!
-    expect(query.sql).toContain('n.deleted_at IS NULL')
-    expect(query.sql).toContain('n.id != ?2')
-    expect(query.sql).toContain('folder_shares')
-    expect(query.binds[0]).toBe(USER)
-    expect(query.binds[1]).toBe('src')
+    const tagQuery = db.queriesFor(/WITH matched_tags/)[0]!
+    expect(tagQuery.sql).toContain('n.deleted_at IS NULL')
+    expect(tagQuery.sql).toContain('n.id != ?3')
+    expect(tagQuery.sql).toContain('folder_shares')
+    expect(tagQuery.binds[0]).toBe(USER)
+    expect(tagQuery.binds[2]).toBe('src')
+    const keywordQuery = db.queriesFor(/notes_fts MATCH/)[0]!
+    expect(keywordQuery.sql).toContain('n.deleted_at IS NULL')
+    expect(keywordQuery.sql).toContain('n.id != ?3')
+    expect(keywordQuery.sql).toContain('folder_shares')
+    expect(keywordQuery.binds[2]).toBe('src')
+    expect(keywordQuery.binds[3]).toBe(USER)
   })
 
   it('falls back gracefully when Workers AI throws', async () => {
@@ -252,7 +264,7 @@ describe('findRelatedNotes', () => {
       ENABLED,
       { match: /SELECT e\.vector FROM ai_note_embeddings e/, rows: [] },
       {
-        match: /FROM notes n/,
+        match: /notes_fts MATCH/,
         rows: [{ id: 'f1', title: 'Fallback Note', excerpt: 'typescript', updated_at: 100, shared_tags: 0 }],
       },
     ])

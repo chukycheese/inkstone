@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { ArrowUpRight, ChevronDown, Sparkles } from 'lucide-react'
 import type { RelatedNote } from '@shared/types'
 import { api } from '../../lib/api'
@@ -7,39 +7,44 @@ import { useBreakpoint } from '../../lib/hooks'
 import { t } from '../../lib/i18n'
 import { useNotes } from '../../store/notes'
 
+interface RelatedState {
+  noteId: string
+  related: RelatedNote[]
+  loaded: boolean
+}
+
 export function RelatedNotesPanel({ noteId }: { noteId: string }) {
-  const [related, setRelated] = useState<RelatedNote[]>([])
-  const [expandedPref, setExpandedPref] = useState<boolean | null>(null)
   const isMobile = useBreakpoint() === 'mobile'
-  const expanded = expandedPref ?? !isMobile
+  const [expandedPref, setExpandedPref] = useState<{ noteId: string; value: boolean } | null>(null)
+  const [state, setState] = useState<RelatedState>({ noteId: '', related: [], loaded: false })
   const listId = useId()
   const openNote = useNotes((s) => s.openNote)
   const rev = useNotes((s) => s.notes[noteId]?.rev ?? 0)
-  const prevNoteIdRef = useRef(noteId)
+
+  const pref = expandedPref?.noteId === noteId ? expandedPref.value : null
+  const expanded = pref ?? !isMobile
+  const related = state.noteId === noteId ? state.related : []
+  const loaded = state.noteId === noteId && state.loaded
 
   useEffect(() => {
-    if (prevNoteIdRef.current !== noteId) {
-      prevNoteIdRef.current = noteId
-      setRelated([])
-      setExpandedPref(null)
-    }
+    if (!expanded) return
     const controller = new AbortController()
     let cancelled = false
     api.notes
       .related(noteId, controller.signal)
       .then((res) => {
-        if (!cancelled) setRelated(res.related)
+        if (!cancelled) setState({ noteId, related: res.related, loaded: true })
       })
       .catch(() => {
-        if (!cancelled) setRelated([])
+        if (!cancelled) setState({ noteId, related: [], loaded: true })
       })
     return () => {
       cancelled = true
       controller.abort()
     }
-  }, [noteId, rev])
+  }, [noteId, rev, expanded])
 
-  if (related.length === 0) return null
+  if (loaded && related.length === 0) return null
 
   return (
     <section
@@ -52,12 +57,12 @@ export function RelatedNotesPanel({ noteId }: { noteId: string }) {
         type="button"
         aria-expanded={expanded}
         aria-controls={expanded ? listId : undefined}
-        onClick={() => setExpandedPref(!expanded)}
+        onClick={() => setExpandedPref({ noteId, value: !expanded })}
         className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[10.5px] font-semibold tracking-[0.06em] text-[var(--text-quaternary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent)]"
       >
         <Sparkles size={11} className="shrink-0" />
         <span>{t('workspace.related_notes')}</span>
-        <span className="tabular">· {related.length}</span>
+        {loaded && <span className="tabular">· {related.length}</span>}
         <ChevronDown
           size={12}
           className={cn('ml-auto shrink-0 transition-transform', expanded && 'rotate-180')}
