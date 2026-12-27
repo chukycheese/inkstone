@@ -18,6 +18,7 @@ import {
 import { verifyMcpApiKey } from '../mcp/api-keys'
 import { getMcpPreferences, MCP_SCOPES } from '../mcp/settings'
 import { createMcpNote } from '../mcp/writes'
+import { predictFolderShadow } from '../lib/folder-classifier'
 
 export const captureRoutes = new Hono<AppBindings>()
 
@@ -54,6 +55,7 @@ captureRoutes.post('/', async (c) => {
             { env: c.env, userId, ftsEnabled, executionCtx: c.executionCtx as ExecutionContext },
             { operationId: newId(), title, content, folderId: folderFromForm ?? null },
           )
+          c.executionCtx.waitUntil(predictFolderShadow(c.env, userId, { noteId: note.id, title: note.title, content }))
           const origin = new URL(c.req.url).origin
           return c.json({ ok: true, note: { id: note.id, title: note.title, url: `${origin}/n/${note.id}`, rev: note.rev, folder_id: note.folderId } }, 201)
         }
@@ -162,6 +164,7 @@ captureRoutes.post('/', async (c) => {
       folderId,
     },
   )
+  c.executionCtx.waitUntil(predictFolderShadow(c.env, userId, { noteId: note.id, title: note.title, content }))
 
   const origin = new URL(c.req.url).origin
   return c.json(
