@@ -93,6 +93,12 @@ function seedTag(sqlite: SqliteD1, id: string, userId: string, name: string, not
   }
 }
 
+function seedQueue(sqlite: SqliteD1, noteId: string, userId: string, kind: 'upsert' | 'delete', createdAt: number) {
+  sqlite.db.prepare(
+    `INSERT INTO fts_index_queue (user_id, note_id, kind, created_at) VALUES (?, ?, ?, ?)`,
+  ).run(userId, noteId, kind, createdAt)
+}
+
 function queryPlan(sqlite: SqliteD1, sql: string, binds: unknown[]): string[] {
   const rows = sqlite.db
     .prepare(`EXPLAIN QUERY PLAN ${sql}`)
@@ -175,13 +181,70 @@ describe('findRelatedNotes fallback D1 read paths', () => {
 
     const ftsStatements = recorded.filter((stmt) => /notes_fts MATCH/.test(stmt.sql))
     expect(ftsStatements).toHaveLength(1)
-    expect(recorded.some((stmt) => /LIKE '/i.test(stmt.sql))).toBe(false)
+    const likeStatements = recorded.filter((stmt) => /\bLIKE\b/i.test(stmt.sql))
+    expect(likeStatements.length).toBeGreaterThan(0)
+    expect(likeStatements.every((stmt) => /fts_index_queue/.test(stmt.sql))).toBe(true)
     expect(fullTableScans(
       recorded.map((stmt, index) => ({
         label: `stmt-${index}`,
         details: queryPlan(sqlite, stmt.sql, stmt.binds),
       })),
     )).toEqual([])
+  })
+
+  it('merges notes still waiting in fts_index_queue into keyword candidates within the bounded window', async () => {
+    const sqlite = makeSqlite(true)
+    seedNote(sqlite, 'src', USER, 'Cloudflare Workers', 'Workers AI and Vectorize guide', { updatedAt: 500, fts: true })
+    seedNote(sqlite, 'indexed-rel', USER, 'Workers Caching', 'Caching in Workers', { updatedAt: 400, fts: true })
+    seedNote(sqlite, 'fresh-rel', USER, 'Workers Pending', 'Fresh note still queued for FTS', { updatedAt: 600 })
+    seedNote(sqlite, 'pending-deleted', USER, 'Workers Deleted', 'deleted pending note', { deletedAt: 999, updatedAt: 700 })
+    seedNote(sqlite, 'pending-other', OTHER, 'Workers Other', 'other user queue note', { updatedAt: 800 })
+    seedNote(sqlite, 'pending-no-match', USER, 'Unrelated', 'zzz nothing in common', { updatedAt: 650 })
+    seedNote(sqlite, 'pending-old', USER, 'Workers Old Pending', 'queued long ago', { updatedAt: 100 })
+    seedQueue(sqlite, 'fresh-rel', USER, 'upsert', 900)
+    seedQueue(sqlite, 'pending-deleted', USER, 'upsert', 890)
+    seedQueue(sqlite, 'pending-no-match', USER, 'upsert', 880)
+    seedQueue(sqlite, 'pending-other', OTHER, 'upsert', 999)
+    seedQueue(sqlite, 'pending-old', USER, 'upsert', 1)
+    for (let index = 0; index < 45; index++) {
+      seedQueue(sqlite, `queue-filler-${index}`, USER, 'upsert', 100 + index)
+    }
+
+    const recorded = recordStatements(sqlite)
+    const res = await findRelatedNotes(
+      {} as never,
+      sqlite as unknown as D1Database,
+      USER,
+      { id: 'src', title: 'Cloudflare Workers', content: 'Workers AI and Vectorize guide', tags: [] },
+    )
+
+    expect(res.mode).toBe('fallback')
+    const ids = res.related.map((item) => item.id)
+    expect(ids).toContain('fresh-rel')
+    expect(ids).toContain('indexed-rel')
+    expect(ids).not.toContain('pending-old')
+    expect(ids).not.toContain('pending-deleted')
+    expect(ids).not.toContain('pending-other')
+    expect(ids).not.toContain('pending-no-match')
+    expect(ids).not.toContain('src')
+
+    const pendingStatements = recorded.filter((stmt) => /FROM \(SELECT q\.note_id AS note_id/.test(stmt.sql))
+    expect(pendingStatements).toHaveLength(1)
+    const pending = pendingStatements[0]!
+    expect(pending.sql).toContain('fts_index_queue')
+    expect(pending.sql).toContain('deleted_at IS NULL')
+    expect(pending.sql).toContain('n.id != ?2')
+    expect(pending.sql).toContain('folder_shares')
+    expect(pending.binds[0]).toBe(USER)
+    expect(pending.binds[1]).toBe('src')
+    expect(pending.binds[2]).toBe(40)
+    const details = queryPlan(sqlite, pending.sql, pending.binds)
+    expect(details.some((line) => line.includes('idx_fts_index_queue_due'))).toBe(true)
+    expect(fullTableScans([{ label: 'pending', details }])).toEqual([])
+    expect(fullTableScans(recorded.map((stmt, index) => ({
+      label: `stmt-${index}`,
+      details: queryPlan(sqlite, stmt.sql, stmt.binds),
+    })))).toEqual([])
   })
 
   it('scores shared tags above keyword-only matches and honours limit and ordering', async () => {
