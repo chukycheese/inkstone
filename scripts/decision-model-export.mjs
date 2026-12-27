@@ -139,7 +139,7 @@ async function runD1(sql) {
 }
 
 async function fetchFromD1() {
-  const scope = userId ? ` AND user_id = '${userId}'` : ''
+  const scope = userId ? ` AND n.user_id = '${userId}'` : ''
   console.log(`[export] querying remote D1 (read-only SELECT, account=${userId ?? 'ALL'})...`)
   const noteRows = await runD1([
     'SELECT n.id, n.user_id, n.title, substr(n.content, 1, 2000) AS content_head,',
