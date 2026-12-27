@@ -9,6 +9,7 @@ import { aiBudgetDayUTC, getAiBudgetCap, getAiBudgetUsage } from '../lib/ai-budg
 import { getSearchBudgetCap, getSearchBudgetUsage, getSyncPollUsage } from '../lib/search-budget'
 import { DATABASE_STATE_KEY } from '../db/schema'
 import { extractWikiLinks, normalizeLinkKey } from '@shared/markdown-utils'
+import { isStaleVerification, parseWikiMarkers, type WikiTrust } from '../lib/wiki-markers'
 import { resolveCaptureUserId } from './capture'
 import { notifyLintComplete } from './push'
 import { getPushTriggers } from '../lib/push-trigger-settings'
@@ -22,6 +23,24 @@ const LINT_DAILY_META_KEY = 'lint:last_cron_day'
 const LINT_REPORT_TITLE_PREFIX = 'LLM Wiki Lint Report'
 const LINT_REPORT_TITLE_LIKE = `${LINT_REPORT_TITLE_PREFIX}%`
 const LINT_LOGS_FOLDER_NAME = '99 Logs'
+// Markers live in the note head (see wiki-markers.ts), so a short head slice is
+// all the trust scan ever reads — giant notes are never pulled in full.
+const TRUST_HEAD_CHARS = 700
+const TRUST_STALE_SAMPLE = 15
+
+export interface TrustSummary {
+  human_reviewed: number
+  machine_confirmed: number
+  unverified: number
+  reports_excluded: number
+}
+
+export interface StaleVerification {
+  note_id: string
+  title: string
+  verified_at: string
+  updated_at: number
+}
 
 export interface LintReport {
   generated_at: number
@@ -34,6 +53,9 @@ export interface LintReport {
   orphan_notes: Array<{ note_id: string; title: string; updated_at: number }>
   unresolved_links: number
   unresolved_top: Array<{ title: string; count: number }>
+  trust: TrustSummary
+  trust_stale: StaleVerification[]
+  trust_stale_total: number
   ai_budget: { day: string; used: number; cap: number; remaining: number }
   search_budget: { day: string; used: number; cap: number; remaining: number }
   sync_polls: { day: string; count: number }
@@ -96,12 +118,13 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     ).bind(userId, LINT_REPORT_TITLE_LIKE).all<{ title: string; n: number }>(),
   ])
 
-  const [budgetUsed, budgetCap, searchUsed, searchCap, syncPolls] = await Promise.all([
+  const [budgetUsed, budgetCap, searchUsed, searchCap, syncPolls, trust] = await Promise.all([
     getAiBudgetUsage(db, userId, day),
     getAiBudgetCap(db),
     getSearchBudgetUsage(db, userId, day),
     getSearchBudgetCap(db),
     getSyncPollUsage(db, userId, day),
+    scanTrust(db, userId),
   ])
 
   return {
@@ -133,6 +156,9 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     })),
     unresolved_links: unresolved?.n ?? 0,
     unresolved_top: unresolvedTop.results.map((row) => ({ title: row.title, count: row.n })),
+    trust: trust.summary,
+    trust_stale: trust.stale,
+    trust_stale_total: trust.staleTotal,
     ai_budget: {
       day,
       used: budgetUsed,
@@ -147,6 +173,58 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     },
     sync_polls: { day, count: syncPolls },
   }
+}
+
+const TRUST_SUMMARY_KEY: Record<WikiTrust, keyof Omit<TrustSummary, 'reports_excluded'>> = {
+  'human-reviewed': 'human_reviewed',
+  'machine-confirmed': 'machine_confirmed',
+  unverified: 'unverified',
+}
+
+interface TrustScanRow {
+  id: string
+  title: string
+  updated_at: number
+  head: string
+}
+
+/**
+ * Trust/freshness aggregation for the lint report (issue #30). Reads only a
+ * short head slice per note and classifies it with the shared wiki-markers
+ * parser — still SQL-only, no LLM. Notes without any marker count as
+ * `unverified`, and the lint report notes themselves are excluded so the
+ * report never out-ranks the wiki it describes. Stale verifications
+ * (`verified_at` older than the note's last edit day) are listed as a bounded
+ * sample with a full count.
+ */
+export async function scanTrust(
+  db: D1Database,
+  userId: string,
+): Promise<{ summary: TrustSummary; stale: StaleVerification[]; staleTotal: number }> {
+  const { results } = await db.prepare(
+    `SELECT id, title, updated_at, substr(content, 1, ?2) AS head FROM notes
+      WHERE user_id = ?1 AND deleted_at IS NULL
+      ORDER BY updated_at DESC`,
+  ).bind(userId, TRUST_HEAD_CHARS).all<TrustScanRow>()
+
+  const summary: TrustSummary = { human_reviewed: 0, machine_confirmed: 0, unverified: 0, reports_excluded: 0 }
+  const stale: StaleVerification[] = []
+  let staleTotal = 0
+  for (const row of results) {
+    if (row.title.startsWith(LINT_REPORT_TITLE_PREFIX)) {
+      summary.reports_excluded++
+      continue
+    }
+    const markers = parseWikiMarkers(row.head)
+    summary[TRUST_SUMMARY_KEY[markers.trust]]++
+    if (markers.verifiedAt && isStaleVerification(markers.verifiedAt, row.updated_at)) {
+      staleTotal++
+      if (stale.length < TRUST_STALE_SAMPLE) {
+        stale.push({ note_id: row.id, title: row.title, verified_at: markers.verifiedAt, updated_at: row.updated_at })
+      }
+    }
+  }
+  return { summary, stale, staleTotal }
 }
 
 // Manual health-check endpoint: same authentication as /api/capture.
@@ -288,6 +366,18 @@ export function renderReportMarkdown(report: LintReport): string {
   if (report.unresolved_top.length) {
     // These targets are unresolved by definition, so they stay plain text.
     lines.push('', ...report.unresolved_top.map((l) => `- ${oneLine(l.title) || '_(제목 없음)_'} ×${l.count}`))
+  }
+
+  const trust = report.trust
+  lines.push(
+    '',
+    `## 신뢰 등급 (trust) — human-reviewed ${trust.human_reviewed} / machine-confirmed ${trust.machine_confirmed} / unverified ${trust.unverified}`,
+  )
+  lines.push(`- 마커 없는 노트는 unverified로 집계하며, lint 보고서 ${trust.reports_excluded}건은 제외합니다.`)
+
+  lines.push('', `## 오래된 검증 (verified_at < updated_at) — ${report.trust_stale_total}건`)
+  if (report.trust_stale.length) {
+    lines.push('', ...report.trust_stale.map((n) => `- ${reportLink(n.title)} — verified_at ${n.verified_at}`))
   }
 
   lines.push('', `## AI 예산 사용량 (Workers AI, ${report.ai_budget.day} UTC)`)
