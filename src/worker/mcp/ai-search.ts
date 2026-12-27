@@ -782,6 +782,7 @@ export const SUGGEST_TAGS_MAX_LIMIT = 10
 const RELATED_HYDRATE_MULTIPLIER = 3
 const RELATED_FALLBACK_CANDIDATE_LIMIT = 40
 const RELATED_FALLBACK_RECENT_LIMIT = 100
+const RELATED_FALLBACK_PENDING_LIMIT = 40
 const SUGGEST_TAG_SIMILAR_NOTES_LIMIT = 8
 const SUGGEST_TAG_MIN_SIMILARITY = 0.2
 const USER_TAG_LOOKUP_LIMIT = 100
@@ -996,6 +997,7 @@ async function collectKeywordRelatedCandidates(
   excludeNoteId: string,
 ): Promise<RelatedFallbackRow[]> {
   const match = buildRelatedFtsQuery(keywords)
+  let indexed: RelatedFallbackRow[] = []
   if (match) {
     try {
       const { results } = await db
@@ -1014,12 +1016,53 @@ async function collectKeywordRelatedCandidates(
         )
         .bind(match, RELATED_FALLBACK_CANDIDATE_LIMIT, excludeNoteId, userId)
         .all<RelatedFallbackRow>()
-      return results
+      indexed = results
     } catch (error) {
       console.warn('[inkstone] Related notes FTS lookup failed; using bounded recent scan:', error instanceof Error ? error.message : error)
+      indexed = await collectRecentLikeRelatedCandidates(db, userId, keywords, excludeNoteId)
     }
+  } else {
+    indexed = await collectRecentLikeRelatedCandidates(db, userId, keywords, excludeNoteId)
   }
-  return collectRecentLikeRelatedCandidates(db, userId, keywords, excludeNoteId)
+  const pending = await collectPendingKeywordCandidates(db, userId, keywords, excludeNoteId)
+  const seen = new Set(indexed.map((row) => row.id))
+  return [...indexed, ...pending.filter((row) => !seen.has(row.id))]
+}
+
+async function collectPendingKeywordCandidates(
+  db: D1Database,
+  userId: string,
+  keywords: readonly string[],
+  excludeNoteId: string,
+): Promise<RelatedFallbackRow[]> {
+  const binds: unknown[] = [userId, excludeNoteId, RELATED_FALLBACK_PENDING_LIMIT]
+  const conditions: string[] = []
+  for (const keyword of keywords) {
+    binds.push(`%${escapeLikePattern(keyword)}%`)
+    const kwBind = `?${binds.length}`
+    conditions.push(`(n.title LIKE ${kwBind} ESCAPE '\\' OR n.excerpt LIKE ${kwBind} ESCAPE '\\')`)
+  }
+  binds.push(RELATED_FALLBACK_CANDIDATE_LIMIT)
+  const limitBind = `?${binds.length}`
+  const { results } = await db
+    .prepare(
+      `SELECT n.id, n.title, n.excerpt, n.updated_at, 0 AS shared_tags
+         FROM (SELECT q.note_id AS note_id
+                 FROM fts_index_queue q
+                WHERE q.user_id = ?1 AND q.kind = 'upsert'
+                ORDER BY q.created_at DESC
+                LIMIT ?3) pending
+         JOIN notes n ON n.id = pending.note_id
+        WHERE n.deleted_at IS NULL
+          AND n.id != ?2
+          AND ${noteAccessSql('n', '?1')}
+          AND (${conditions.join(' OR ')})
+        ORDER BY n.updated_at DESC
+        LIMIT ${limitBind}`,
+    )
+    .bind(...binds)
+    .all<RelatedFallbackRow>()
+  return results
 }
 
 async function collectRecentLikeRelatedCandidates(
