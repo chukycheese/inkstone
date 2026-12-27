@@ -1,5 +1,5 @@
 
-import { toPlainText } from '@shared/markdown-utils'
+import { segmentCJK, toPlainText } from '@shared/markdown-utils'
 import { truncateText } from '@shared/text-utils'
 import type { RelatedNote, SuggestedTag } from '@shared/types'
 import { getMeta, selectQueueUsersRoundRobin, setMeta } from '../db/metadata'
@@ -503,11 +503,18 @@ async function loadSemanticCandidates(
 async function readSemanticVersion(db: D1Database, userId: string): Promise<number> {
   const row = await db
     .prepare(
-      `SELECT MAX(indexed_at) AS version FROM ai_note_embeddings
-        WHERE (user_id = ?1 OR user_id IN (
-          SELECT fs.owner_user_id FROM folder_shares fs
-          JOIN folders sf ON sf.id = fs.folder_id AND sf.deleted_at IS NULL AND sf.user_id = fs.owner_user_id
-          WHERE fs.grantee_user_id = ?1))`,
+      `SELECT MAX(version) AS version FROM (
+         SELECT MAX(indexed_at) AS version FROM ai_note_embeddings
+          WHERE user_id = ?1
+         UNION ALL
+         SELECT (
+           SELECT MAX(indexed_at) AS version FROM ai_note_embeddings
+            WHERE user_id = fs.owner_user_id
+         ) AS version
+           FROM folder_shares fs
+           JOIN folders sf ON sf.id = fs.folder_id AND sf.deleted_at IS NULL AND sf.user_id = fs.owner_user_id
+          WHERE fs.grantee_user_id = ?1
+       )`,
     )
     .bind(userId)
     .first<{ version: number | null }>()
@@ -773,7 +780,8 @@ export const RELATED_NOTES_MAX_LIMIT = 10
 export const SUGGEST_TAGS_DEFAULT_LIMIT = 5
 export const SUGGEST_TAGS_MAX_LIMIT = 10
 const RELATED_HYDRATE_MULTIPLIER = 3
-const RELATED_FALLBACK_SCAN_LIMIT = 20
+const RELATED_FALLBACK_CANDIDATE_LIMIT = 40
+const RELATED_FALLBACK_RECENT_LIMIT = 100
 const SUGGEST_TAG_SIMILAR_NOTES_LIMIT = 8
 const SUGGEST_TAG_MIN_SIMILARITY = 0.2
 const USER_TAG_LOOKUP_LIMIT = 100
@@ -858,14 +866,15 @@ async function loadOrEmbedNoteVector(
 ): Promise<Float32Array | null> {
   const existing = await db.prepare(
     `SELECT e.vector FROM ai_note_embeddings e
-      WHERE e.note_id = ?1 AND (
-        e.user_id = ?2 OR EXISTS (
-          SELECT 1 FROM notes n
-          WHERE n.id = e.note_id AND n.user_id = e.user_id
-            AND n.deleted_at IS NULL AND ${noteAccessSql('n', '?2')}
-        )
-      )
-      LIMIT 1`,
+      WHERE e.user_id = ?2 AND e.note_id = ?1
+     UNION ALL
+     SELECT e.vector FROM folder_shares fs
+       JOIN folders sf ON sf.id = fs.folder_id AND sf.deleted_at IS NULL AND sf.user_id = fs.owner_user_id
+       JOIN ai_note_embeddings e ON e.user_id = fs.owner_user_id AND e.note_id = ?1
+       JOIN notes n ON n.id = e.note_id AND n.user_id = e.user_id
+         AND n.folder_id = fs.folder_id AND n.deleted_at IS NULL
+      WHERE fs.grantee_user_id = ?2
+     LIMIT 1`,
   ).bind(note.id, userId).first<{ vector: ArrayBuffer }>()
   if (existing?.vector) return decodeVector(existing.vector)
   const text = `${note.title}\n${note.content}`.slice(0, EMBED_TEXT_MAX_CHARS)
@@ -879,6 +888,14 @@ async function loadOrEmbedNoteVector(
   return vector
 }
 
+interface RelatedFallbackRow {
+  id: string
+  title: string
+  excerpt: string
+  updated_at: number
+  shared_tags: number
+}
+
 async function findRelatedNotesFallback(
   db: D1Database,
   userId: string,
@@ -889,48 +906,21 @@ async function findRelatedNotesFallback(
   const keywords = extractContentKeywords(note.title, note.content, new Set(), 5).map((kw) => kw.name)
   if (noteTags.length === 0 && keywords.length === 0) return []
 
-  const binds: unknown[] = [userId, note.id]
-  const conditions: string[] = []
-  let sharedTagExpr = '0'
+  const rowsById = new Map<string, RelatedFallbackRow>()
+  const collect = (rows: readonly RelatedFallbackRow[]) => {
+    for (const row of rows) {
+      if (!rowsById.has(row.id)) rowsById.set(row.id, row)
+    }
+  }
 
   if (noteTags.length > 0) {
-    binds.push(JSON.stringify(noteTags))
-    const tagsBind = `?${binds.length}`
-    sharedTagExpr = `(SELECT COUNT(*) FROM note_tags nt JOIN tags t ON t.id = nt.tag_id
-      WHERE nt.note_id = n.id AND t.user_id = n.user_id
-        AND lower(t.name) IN (SELECT value FROM json_each(${tagsBind})))`
-    conditions.push(`EXISTS (SELECT 1 FROM note_tags nt JOIN tags t ON t.id = nt.tag_id
-      WHERE nt.note_id = n.id AND t.user_id = n.user_id
-        AND lower(t.name) IN (SELECT value FROM json_each(${tagsBind})))`)
+    collect(await collectTagRelatedCandidates(db, userId, noteTags, note.id))
+  }
+  if (keywords.length > 0) {
+    collect(await collectKeywordRelatedCandidates(db, userId, keywords, note.id))
   }
 
-  for (const keyword of keywords) {
-    binds.push(`%${escapeLikePattern(keyword)}%`)
-    const kwBind = `?${binds.length}`
-    conditions.push(`(n.title LIKE ${kwBind} ESCAPE '\\' OR n.excerpt LIKE ${kwBind} ESCAPE '\\')`)
-  }
-
-  binds.push(RELATED_FALLBACK_SCAN_LIMIT)
-  const limitBind = `?${binds.length}`
-
-  const { results } = await db.prepare(
-    `SELECT n.id, n.title, n.excerpt, n.updated_at, ${sharedTagExpr} AS shared_tags
-      FROM notes n
-      WHERE ${noteAccessSql('n', '?1')}
-        AND n.deleted_at IS NULL
-        AND n.id != ?2
-        AND (${conditions.join(' OR ')})
-      ORDER BY shared_tags DESC, n.updated_at DESC
-      LIMIT ${limitBind}`,
-  ).bind(...binds).all<{
-    id: string
-    title: string
-    excerpt: string
-    updated_at: number
-    shared_tags: number
-  }>()
-
-  const scored: RelatedNote[] = results.map((row) => {
+  const scored: RelatedNote[] = [...rowsById.values()].map((row) => {
     const titleLower = row.title.toLowerCase()
     const excerptLower = row.excerpt.toLowerCase()
     let keywordScore = 0
@@ -952,6 +942,142 @@ async function findRelatedNotesFallback(
   return scored
     .sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
     .slice(0, limit)
+}
+
+async function collectTagRelatedCandidates(
+  db: D1Database,
+  userId: string,
+  noteTags: readonly string[],
+  excludeNoteId: string,
+): Promise<RelatedFallbackRow[]> {
+  const { results } = await db
+    .prepare(
+      `WITH matched_tags(id, user_id) AS (
+         SELECT t.id, t.user_id FROM tags t
+          WHERE t.user_id = ?1 AND t.name COLLATE NOCASE IN (SELECT value FROM json_each(?2))
+         UNION
+         SELECT t.id, t.user_id FROM folder_shares fs
+           JOIN folders sf ON sf.id = fs.folder_id AND sf.deleted_at IS NULL AND sf.user_id = fs.owner_user_id
+           JOIN tags t ON t.user_id = fs.owner_user_id AND t.name COLLATE NOCASE IN (SELECT value FROM json_each(?2))
+          WHERE fs.grantee_user_id = ?1
+       )
+       SELECT n.id, n.title, n.excerpt, n.updated_at, COUNT(*) AS shared_tags
+       FROM matched_tags mt
+       CROSS JOIN note_tags nt
+       CROSS JOIN notes n
+       WHERE nt.tag_id = mt.id
+         AND n.id = nt.note_id
+         AND n.user_id = mt.user_id
+         AND n.deleted_at IS NULL
+         AND n.id != ?3
+       GROUP BY n.id
+       ORDER BY shared_tags DESC, n.updated_at DESC
+       LIMIT ?4`,
+    )
+    .bind(userId, JSON.stringify(noteTags), excludeNoteId, RELATED_FALLBACK_CANDIDATE_LIMIT)
+    .all<RelatedFallbackRow>()
+  return results
+}
+
+function buildRelatedFtsQuery(keywords: readonly string[]): string {
+  const terms: string[] = []
+  for (const keyword of keywords) {
+    const seg = segmentCJK(keyword).trim().replace(/"/g, '')
+    if (!seg) continue
+    terms.push(seg.includes(' ') ? `"${seg}"` : `"${seg}"*`)
+  }
+  return terms.length ? `{title body} : (${terms.join(' OR ')})` : ''
+}
+
+async function collectKeywordRelatedCandidates(
+  db: D1Database,
+  userId: string,
+  keywords: readonly string[],
+  excludeNoteId: string,
+): Promise<RelatedFallbackRow[]> {
+  const match = buildRelatedFtsQuery(keywords)
+  if (match) {
+    try {
+      const { results } = await db
+        .prepare(
+          `SELECT n.id, n.title, n.excerpt, n.updated_at, 0 AS shared_tags
+             FROM (SELECT note_id, user_id FROM notes_fts
+                    WHERE notes_fts MATCH ?1
+                    ORDER BY bm25(notes_fts, 0.0, 0.0, 10.0, 1.0)
+                    LIMIT ?2) f
+             JOIN notes n ON n.id = f.note_id AND n.user_id = f.user_id
+            WHERE n.deleted_at IS NULL
+              AND n.id != ?3
+              AND ${noteAccessSql('n', '?4')}
+            ORDER BY n.updated_at DESC
+            LIMIT ?2`,
+        )
+        .bind(match, RELATED_FALLBACK_CANDIDATE_LIMIT, excludeNoteId, userId)
+        .all<RelatedFallbackRow>()
+      return results
+    } catch (error) {
+      console.warn('[inkstone] Related notes FTS lookup failed; using bounded recent scan:', error instanceof Error ? error.message : error)
+    }
+  }
+  return collectRecentLikeRelatedCandidates(db, userId, keywords, excludeNoteId)
+}
+
+async function collectRecentLikeRelatedCandidates(
+  db: D1Database,
+  userId: string,
+  keywords: readonly string[],
+  excludeNoteId: string,
+): Promise<RelatedFallbackRow[]> {
+  const binds: unknown[] = [userId, excludeNoteId, RELATED_FALLBACK_RECENT_LIMIT]
+  const conditions: string[] = []
+  for (const keyword of keywords) {
+    binds.push(`%${escapeLikePattern(keyword)}%`)
+    const kwBind = `?${binds.length}`
+    conditions.push(`(recent.title LIKE ${kwBind} ESCAPE '\\' OR recent.excerpt LIKE ${kwBind} ESCAPE '\\')`)
+  }
+  binds.push(RELATED_FALLBACK_CANDIDATE_LIMIT)
+  const recentLimitBind = `?${binds.length}`
+  const recentLike = db
+    .prepare(
+      `SELECT recent.id, recent.title, recent.excerpt, recent.updated_at, 0 AS shared_tags FROM (
+         SELECT n.id, n.title, n.excerpt, n.updated_at
+           FROM notes n
+          WHERE n.user_id = ?1 AND n.deleted_at IS NULL AND n.id != ?2
+          ORDER BY n.is_archived ASC, n.updated_at DESC
+          LIMIT ?3
+       ) recent
+       WHERE ${conditions.join(' OR ')}
+       ORDER BY recent.updated_at DESC
+       LIMIT ${recentLimitBind}`,
+    )
+    .bind(...binds)
+    .all<RelatedFallbackRow>()
+
+  const sharedBinds: unknown[] = [userId, excludeNoteId]
+  const sharedConditions: string[] = []
+  for (const keyword of keywords) {
+    sharedBinds.push(`%${escapeLikePattern(keyword)}%`)
+    const kwBind = `?${sharedBinds.length}`
+    sharedConditions.push(`(n.title LIKE ${kwBind} ESCAPE '\\' OR n.excerpt LIKE ${kwBind} ESCAPE '\\')`)
+  }
+  sharedBinds.push(RELATED_FALLBACK_CANDIDATE_LIMIT)
+  const sharedLimitBind = `?${sharedBinds.length}`
+  const sharedLike = db
+    .prepare(
+      `SELECT n.id, n.title, n.excerpt, n.updated_at, 0 AS shared_tags
+         FROM folder_shares fs
+         JOIN folders sf ON sf.id = fs.folder_id AND sf.deleted_at IS NULL AND sf.user_id = fs.owner_user_id
+         JOIN notes n ON n.folder_id = fs.folder_id AND n.user_id = fs.owner_user_id
+        WHERE fs.grantee_user_id = ?1 AND n.deleted_at IS NULL AND n.id != ?2
+          AND (${sharedConditions.join(' OR ')})
+        ORDER BY n.updated_at DESC
+        LIMIT ${sharedLimitBind}`,
+    )
+    .bind(...sharedBinds)
+    .all<RelatedFallbackRow>()
+
+  const [recent, shared] = await Promise.all([recentLike, sharedLike])
+  return [...recent.results, ...shared.results]
 }
 
 export async function suggestSemanticTags(
