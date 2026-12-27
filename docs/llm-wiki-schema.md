@@ -29,11 +29,30 @@ LLM Wiki는 지식베이스(KB)를 **계층**, **오퍼레이션**, **규율**�
 | `> status: distilled` | 아래(body의 시작 부분)에 `## Wiki` 정제 섹션이 있음 |
 | `> status: answer` | query 오퍼레이션이 생성한 합성 답변 노트 |
 | `> status: lint` | lint 오퍼레이션이 생성한 건강검진 보고서 |
+| `> trust: unverified` | 기본 신뢰 등급. 검증되지 않음 (마커가 없는 노트도 unverified로 간주) |
+| `> trust: machine-confirmed` | 기계 검증 — 테스트·스크립트·크론 등 코드가 내용을 확인함 |
+| `> trust: human-reviewed` | 사람이 직접 읽고 확인함 |
+| `> verified_at: YYYY-MM-DD` | 선택. 마지막 검증 시각 (ISO 날짜 또는 `YYYY-MM-DDTHH:MM:SSZ`) |
 | `Markdown Content:` | 캡처된 원문 본문의 시작 (capture가 삽입) |
 
 - distill 후보 조건: `Markdown Content:` 존재 + `> status: distilled` 부재
   + 본문 400자 이상 + 검증되지 않은 broken 패턴이 아닐 것.
 - 상태 마커가 "distilled"인데 `## Wiki` 섹션이 없는 노트는 lint가 걸러낸다.
+
+### 신뢰·신선도 규율 (Issue #30)
+
+- 신뢰 마커는 `> status:`와 같은 규율로 노트 본문 상단(`## Wiki` 블록 또는 선두 ~15줄)에 둔다.
+  파서는 코드 블록 안이나 표·중첩 인용문에 등장한 예시 문자열을 마커로 인식하지 않는다.
+- **등급 승급**: distill이 만든 요약은 LLM 결과물이므로 항상 `> trust: unverified`에서 시작한다.
+  `machine-confirmed`/`human-reviewed` 승급은 사람(또는 검증 스크립트)이 마커를 직접 고쳐 기록한다.
+- **신선도 규칙**: `verified_at`이 존재하고 노트의 마지막 수정일(`updated_at`)보다 이전 날이면
+  **stale(오래된 검증)**로 분류한다. 비교는 날짜(UTC 일 단위) 단위이며, 같은 날 수정은 stale로
+  과잉 탐지하지 않는다(보수적 기준 — `verified_at`은 일 단위 정밀도라 같은 날짜 안에서는 선후를
+  알 수 없음). `verified_at`이 없거나 형식이 잘못된 노트는 stale로 보지 않는다.
+- **refresh와의 관계**: refresh로 재정제하면 본문이 다시 쓰여 이전 검증이 무효가 되므로,
+  `## Wiki` 블록은 `> trust: unverified`부터 다시 기록된다. 재검증 후 등급을 다시 올린다.
+- lint가 이 규율을 집계한다: 등급별 노트 수(마커 없는 노트는 unverified, lint 보고서 자체는 제외)와
+  오래된 검증 노트 목록(`verified_at < updated_at`, 최대 15건 샘플 + 전체 건수).
 
 ## 3. 폴더 규칙
 
@@ -71,7 +90,8 @@ LLM Wiki는 지식베이스(KB)를 **계층**, **오퍼레이션**, **규율**�
 
 ### lint — 건강검진
 - `POST /api/lint` `{dry_run?, save?, folder_id?}`: 미처리 raw 캡처, broken 본문,
-  고아 노트(위키링크 없음), 미해결 위키링크를 SQL로 집계한다 (LLM 미사용).
+  고아 노트(위키링크 없음), 미해결 위키링크, 신뢰 등급·오래된 검증(stale) 노트를
+  SQL/경량 파싱으로 집계한다 (LLM 미사용).
 - 매시간 크론이 일일 1회 보고서 노트(`> status: lint`)를 `99 Logs`에 생성한다.
   `save: true`로 저장할 때도 같으며, `folder_id`를 지정하면 그 폴더를 우선한다.
   `99 Logs` 폴더가 없으면 자동으로 만들고, 이미 있으면 재사용한다.

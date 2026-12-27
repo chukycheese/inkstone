@@ -15,6 +15,7 @@ import { resolveCaptureUserId } from './capture'
 import { notifyDistillComplete } from './push'
 import { getPushTriggers } from '../lib/push-trigger-settings'
 import { predictFolderShadow } from '../lib/folder-classifier'
+import { DEFAULT_TRUST_MARKER } from '../lib/wiki-markers'
 
 export const distillRoutes = new Hono<AppBindings>()
 
@@ -294,7 +295,7 @@ async function distillOne(
   }
 
   const hasWikiSection = /^##\s+Wiki\s*$/mi.test(row.content)
-  const sectionBody = `> status: distilled\n${refresh ? '> refresh: v3\n' : ''}\n${markdown.trim()}`
+  const sectionBody = buildWikiSectionBody(markdown, refresh)
   const section = `## Wiki\n\n${sectionBody}\n\n---\n`
   try {
     const note = await editMcpNote(context, {
@@ -332,6 +333,19 @@ async function distillOne(
     console.warn(`[distill] write failed for ${row.id}: ${message}`)
     return { ok: false, note_id: row.id, title: row.title, error: message }
   }
+}
+
+/**
+ * Builds the `## Wiki` block written above the distilled markdown: the status
+ * marker, then the default trust marker. Distill output is an LLM summary, so
+ * it is always `unverified` — trust only rises when a human or a script edits
+ * the marker later. A refresh rewrites the note body, which invalidates any
+ * previous review, so the block (and its trust level) is rebuilt from scratch.
+ */
+export function buildWikiSectionBody(markdown: string, refresh = false): string {
+  const markers = [DISTILL_MARKER, DEFAULT_TRUST_MARKER]
+  if (refresh) markers.push(REFRESH_MARKER)
+  return `${markers.join('\n')}\n\n${markdown.trim()}`
 }
 
 function extractDistillBody(content: string): string {
