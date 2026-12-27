@@ -3,6 +3,7 @@ import { getMeta, setMeta } from '../db/metadata'
 import { sendPushToUser } from '../routes/push'
 import { toKstDayAndMinutes } from './kst-time'
 import { getPushTriggers, isWorkoutDue, workoutSentKey } from './push-trigger-settings'
+import { isWorkoutReminderDue, resolvePushSlotHint } from './push-window'
 
 /**
  * CKCZ-29: weekly workout-plan reminder. Runs on every scheduled tick and
@@ -20,6 +21,7 @@ export async function runWorkoutReminders(env: Env, now: Date = new Date()): Pro
   try {
     if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return outcome
     const kst = toKstDayAndMinutes(now)
+    if (!isWorkoutReminderDue(await resolvePushSlotHint(env), kst.minutes)) return outcome
     const { results } = await env.DB.prepare(
       `SELECT DISTINCT user_id FROM push_subscriptions`,
     ).all<{ user_id: string }>()

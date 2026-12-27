@@ -22,6 +22,7 @@ import {
   normalizePushTriggers,
   putPushTriggers,
 } from '../lib/push-trigger-settings'
+import { refreshPushSlotHint } from '../lib/push-window'
 
 export const pushRoutes = new Hono<AppBindings>()
 
@@ -160,6 +161,7 @@ pushRoutes.put('/vocab-schedule', async (c) => {
   const body = await readJson<Record<string, unknown>>(c, JSON_BODY_LIMITS.small)
   const schedule = normalizeVocabSchedule(body)
   await putVocabSchedule(c.env.DB, userId, schedule)
+  await refreshPushSlotHint(c.env)
   return c.json({ ok: true, schedule })
 })
 
@@ -174,6 +176,7 @@ pushRoutes.put('/triggers', async (c) => {
   const body = await readJson<Record<string, unknown>>(c, JSON_BODY_LIMITS.small)
   const triggers = normalizePushTriggers(body)
   await putPushTriggers(c.env.DB, userId, triggers)
+  await refreshPushSlotHint(c.env)
   return c.json({ ok: true, triggers })
 })
 

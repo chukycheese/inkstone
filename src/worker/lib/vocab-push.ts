@@ -6,6 +6,8 @@ import { hasChatProvider, runChatModel } from './ai-chat'
 import { buildStudyPushPayload, selectStudyDocumentForDay } from './english-study'
 import { sendPushToUser } from '../routes/push'
 import { isSlotDue, parseSlotTime, toKstDayAndMinutes } from './kst-time'
+import { getVocabSchedule, VOCAB_DEFAULT_WORD_SLOTS } from './vocab-schedule'
+import { isVocabPushDue, resolvePushSlotHint } from './push-window'
 
 /**
  * CKCZ-28: daily English word + quiz push notifications.
@@ -60,14 +62,6 @@ export const VOCAB_START_DAY = '2026-10-12'
 /** Exam target: the rotation provably covers the pool before this day. */
 export const VOCAB_EXAM_DAY = '2026-12-05'
 
-/** Default send times, `HH:MM` in KST (the user is on KST). */
-export const VOCAB_DEFAULT_WORD_SLOTS = ['08:00', '12:30', '19:00'] as const
-export const VOCAB_DEFAULT_QUIZ_TIME = '08:05'
-
-/** A slot counts as due for this long after its configured time. */
-export const VOCAB_SLOT_WINDOW_MINUTES = 60
-
-export const VOCAB_SCHEDULE_META_PREFIX = 'vocab-schedule:'
 export const VOCAB_SENT_META_PREFIX = 'vocab-push-sent:'
 
 const SLOT_LABELS = ['아침', '점심', '저녁'] as const
@@ -201,61 +195,21 @@ export function selectDayWords(pool: VocabWord[], dayIndex: number): VocabWord[]
 }
 
 export { isSlotDue, parseSlotTime, toKstDayAndMinutes } from './kst-time'
-
-export interface VocabSchedule {
-  /** Master toggle for word + quiz pushes. Default off (CKCZ-27 convention). */
-  enabled: boolean
-  /** Three word-push times, `HH:MM` KST. */
-  wordSlots: [string, string, string]
-  /** Quiz-push time, `HH:MM` KST. */
-  quizTime: string
-}
-
-export function defaultVocabSchedule(): VocabSchedule {
-  return {
-    enabled: false,
-    wordSlots: [...VOCAB_DEFAULT_WORD_SLOTS] as [string, string, string],
-    quizTime: VOCAB_DEFAULT_QUIZ_TIME,
-  }
-}
-
-/** Sanitizes stored user input; garbage falls back to defaults per field. */
-export function normalizeVocabSchedule(raw: unknown): VocabSchedule {
-  const defaults = defaultVocabSchedule()
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return defaults
-  const record = raw as Record<string, unknown>
-  const slots = Array.isArray(record.wordSlots) ? record.wordSlots : []
-  return {
-    enabled: typeof record.enabled === 'boolean' ? record.enabled : false,
-    wordSlots: [0, 1, 2].map((i) =>
-      parseSlotTime(slots[i]) != null ? (slots[i] as string).trim() : defaults.wordSlots[i]!,
-    ) as [string, string, string],
-    quizTime: parseSlotTime(record.quizTime) != null
-      ? (record.quizTime as string).trim()
-      : defaults.quizTime,
-  }
-}
-
-export function vocabScheduleKey(userId: string): string {
-  return `${VOCAB_SCHEDULE_META_PREFIX}${userId}`
-}
+export {
+  defaultVocabSchedule,
+  getVocabSchedule,
+  normalizeVocabSchedule,
+  putVocabSchedule,
+  VOCAB_DEFAULT_QUIZ_TIME,
+  VOCAB_DEFAULT_WORD_SLOTS,
+  VOCAB_SCHEDULE_META_PREFIX,
+  VOCAB_SLOT_WINDOW_MINUTES,
+  vocabScheduleKey,
+  type VocabSchedule,
+} from './vocab-schedule'
 
 export function vocabSentKey(userId: string, day: string, slotId: string): string {
   return `${VOCAB_SENT_META_PREFIX}${userId}:${day}:${slotId}`
-}
-
-export async function getVocabSchedule(db: D1Database, userId: string): Promise<VocabSchedule> {
-  const raw = await getMeta(db, vocabScheduleKey(userId))
-  if (!raw) return defaultVocabSchedule()
-  try {
-    return normalizeVocabSchedule(JSON.parse(raw))
-  } catch {
-    return defaultVocabSchedule()
-  }
-}
-
-export async function putVocabSchedule(db: D1Database, userId: string, schedule: VocabSchedule): Promise<void> {
-  await setMeta(db, vocabScheduleKey(userId), JSON.stringify(schedule))
 }
 
 /** Meta key caching one user's parsed vocab pool so cron ticks don't re-scan the giant notes. */
@@ -466,6 +420,7 @@ export async function runVocabPush(env: Env, now: Date = new Date()): Promise<Vo
   try {
     if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return outcome
     const kst = toKstDayAndMinutes(now)
+    if (!isVocabPushDue(await resolvePushSlotHint(env), kst.minutes)) return outcome
     const dayIndex = daysSinceStart(kst.day)
     const { results } = await env.DB.prepare(
       `SELECT DISTINCT user_id FROM push_subscriptions`,
