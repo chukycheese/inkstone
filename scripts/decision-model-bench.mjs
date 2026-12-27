@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Local-only Phase 0 benchmark for the wiki decision model.
+// Local-only Phase 0/0.5 benchmark for the wiki decision model.
 //
 // Primary provider `nvidia-logprobs`: NVIDIA NIM OpenAI-compatible
 // chat/completions with max_tokens=1, temperature=0, logprobs=true,
@@ -7,9 +7,19 @@
 // per-choice probabilities -> accuracy, 10-bin ECE, coverage vs auto-handling
 // accuracy at T=0.70/0.80/0.85/0.90, latency p50/p95, usage/cost estimate.
 //
+// Phase 0.5 additions:
+//   --permutations k   cyclic option-order permutations averaged per note
+//                      (probability space) to cancel first-option bias.
+//   --few-shot k       k shortest-state examples per class, taken from rows
+//                      NOT in the stratified eval sample (no data leakage).
+//   --calibrate        2-fold cross-fit temperature scaling; reports raw vs
+//                      calibrated 10-bin ECE and thresholds.
+//
 // Usage:
 //   node scripts/decision-model-bench.mjs --task router-l1 --limit 40
-//   node scripts/decision-model-bench.mjs --task body-l2 --limit 40
+//   node scripts/decision-model-bench.mjs --task body-l2 --limit 40 --permutations 3
+//   node scripts/decision-model-bench.mjs --task router-l1 --limit 40 \
+//        --permutations 3 --few-shot 1 --calibrate --model nemotron-3.5-lightning-30b-a3b
 //   node scripts/decision-model-bench.mjs --input /path/to/file.jsonl ...
 //   node scripts/decision-model-bench.mjs --provider gradiated   # stub, needs GRADIATED_API_KEY
 //
@@ -34,10 +44,16 @@ const inputArg = arg('input', '')
 const limit = Number(arg('limit', 0)) || 0
 const concurrency = Math.max(1, Number(arg('concurrency', 2)) || 2)
 const timeoutMs = Number(arg('timeout-ms', 60000)) || 60000
-const maxRetries = Number(arg('max-retries', 4)) || 0
+const maxRetries = Number(arg('max-retries', 6)) || 0
+const minDelayMs = Math.max(0, Number(arg('min-delay-ms', 0)) || 0)
 const outArg = arg('out', '')
 const runLabel = String(arg('label', '') || '')
 const modelArg = arg('model', '')
+const permutations = Math.max(1, Number(arg('permutations', 1)) || 1)
+const fewShotK = Math.max(0, Number(arg('few-shot', 0)) || 0)
+const fewShotChars = Math.max(80, Number(arg('few-shot-chars', 320)) || 320)
+const calibrate = has('calibrate')
+const seed = Number(arg('seed', 42)) || 42
 const TMP_DIR = '/tmp/decision-model-eval'
 
 const CLASS_DESC = {
@@ -85,6 +101,17 @@ function choiceMap(rows) {
   return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]))
 }
 
+/** Deterministic PRNG so few-shot selection and fold splits are reproducible. */
+function mulberry32(s) {
+  let a = s >>> 0
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
 function stratifiedSample(rows, max) {
   if (!max || rows.length <= max) return rows
   const byLabel = new Map()
@@ -104,11 +131,59 @@ function stratifiedSample(rows, max) {
   return out
 }
 
-function buildPrompt(choices, state) {
-  const lines = choices.map(([letter, label]) => `${letter}. ${label}${CLASS_DESC[label] ? ` — ${CLASS_DESC[label]}` : ''}`)
+/** Rotate the canonical choice list left by r; prompt letters re-assigned A.. */
+function rotateChoices(choices, r) {
+  const n = choices.length
+  const k = ((r % n) + n) % n
+  return choices.slice(k).concat(choices.slice(0, k))
+}
+
+function letterAt(i) { return String.fromCharCode(65 + i) }
+
+/**
+ * Few-shot examples per class from rows NOT in the eval sample (leakage guard).
+ * Deterministic: shortest-state first per class.
+ */
+function selectFewShot(allRows, sample, choices, k) {
+  if (!k) return []
+  const sampleIds = new Set(sample.map((r) => r.id))
+  const labels = new Set(choices.map(([, l]) => l))
+  const pool = new Map()
+  for (const r of allRows) {
+    if (sampleIds.has(r.id) || !labels.has(r.label)) continue
+    if (!pool.has(r.label)) pool.set(r.label, [])
+    pool.get(r.label).push(r)
+  }
+  const out = []
+  for (const [label, rows] of pool) {
+    rows.sort((a, b) => a.state.length - b.state.length)
+    for (const r of rows.slice(0, k)) {
+      out.push({ label, id: r.id, title: r.title, state: r.state.slice(0, fewShotChars) })
+    }
+  }
+  return out
+}
+
+function buildPrompt(choices, state, opts = {}) {
+  const rotation = opts.rotation ?? 0
+  const ordered = rotateChoices(choices, rotation)
+  const lines = ordered.map(([letter, label], i) =>
+    `${letterAt(i)}. ${label}${CLASS_DESC[label] ? ` — ${CLASS_DESC[label]}` : ''}`)
+  const parts = []
+  if (opts.fewShot?.length) {
+    const labelIdx = new Map(ordered.map(([, label], i) => [label, i]))
+    const blocks = opts.fewShot.map((ex, i) => {
+      const idx = labelIdx.get(ex.label)
+      const letter = idx === undefined ? '?' : letterAt(idx)
+      return `[Example ${i + 1}]\nNote:\n${ex.state}\nAnswer: ${letter}`
+    })
+    parts.push(`Examples:\n${blocks.join('\n\n')}`)
+  }
+  parts.push(`Note:\n${state}`)
+  const tail = opts.fewShot?.length ? 'Answer:' : 'Answer letter:'
   return [
     { role: 'system', content: 'You are a strict single-token classifier for a personal wiki. Choose exactly one option letter. Reply with only the letter, nothing else.' },
-    { role: 'user', content: `Options:\n${lines.join('\n')}\n\nNote:\n${state}\n\nAnswer letter:` },
+    { role: 'user', content: `Options:\n${lines.join('\n')}\n\n${parts.join('\n\n')}\n\n${tail}` },
   ]
 }
 
@@ -128,7 +203,8 @@ function candidateModels() {
     { model: 'nvidia/nemotron-3.5-super-vl-120b-a12b', thinkingOff: false },
   ]
   if (modelArg && modelArg !== true) {
-    return [{ model: modelArg, thinkingOff: true }, { model: modelArg, thinkingOff: false }, ...fallbacks.filter((f) => f.model !== modelArg)]
+    const names = modelArg.includes('/') ? [modelArg] : [modelArg, `nvidia/${modelArg}`]
+    return names.map((m) => ({ model: m, thinkingOff: true }))
   }
   let configured
   try {
@@ -181,7 +257,7 @@ async function chatWithRetry(ctx, messages, opts = {}) {
     attempts.push({ status: r.status, ms: r.ms, error: r.error })
     if (r.ok) return { ...r, attempts }
     if (r.status === 0 || r.status === 429 || r.status >= 500) {
-      const wait = r.retryAfter ? Number(r.retryAfter) * 1000 : Math.min(1000 * 2 ** i, 10000) + Math.random() * 500
+      const wait = r.retryAfter ? Number(r.retryAfter) * 1000 : Math.min(2000 * 2 ** i, 30000) + Math.random() * 1000
       if (i < maxRetries) await sleep(wait)
       continue
     }
@@ -192,44 +268,46 @@ async function chatWithRetry(ctx, messages, opts = {}) {
 
 
 /** Map one top-logprob token to a choice letter (case-insensitive), else null. */
-function tokenToLetter(tok, letters) {
+function tokenToLetter(tok, n) {
   const t = String(tok ?? '').replace(/^[▁Ġ\s]+/, '').trim()
   if (!/^[A-Za-z]$/.test(t)) return null
   const up = t.toUpperCase()
-  return letters.includes(up) ? up : null
+  const idx = up.charCodeAt(0) - 65
+  return idx >= 0 && idx < n ? up : null
 }
 
 /**
- * Softmax-renormalized probabilities over choice letters from top_logprobs.
+ * Softmax-renormalized probabilities over choice letters from top_logprobs,
+ * returned as an array aligned to the ordered (possibly rotated) choices.
  * Case variants of a letter are summed in linear space; letters absent from
  * top-20 get min(present) - 5 nats (documented approximation).
  */
-function extractProbs(choices, lpEntry) {
-  const letters = choices.map(([l]) => l)
+function extractProbs(orderedChoices, lpEntry) {
+  const n = orderedChoices.length
   const top = lpEntry?.top_logprobs ?? []
   const sampled = lpEntry?.token
   const raw = new Map()
   let minLog = Infinity
   for (const t of top) {
-    const letter = tokenToLetter(t.token, letters)
+    const letter = tokenToLetter(t.token, n)
     if (!letter) continue
     minLog = Math.min(minLog, t.logprob)
     raw.set(letter, (raw.get(letter) ?? 0) + Math.exp(t.logprob))
   }
-  if (!raw.size && tokenToLetter(sampled, letters)) {
-    raw.set(tokenToLetter(sampled, letters), Math.exp(lpEntry.logprob ?? -1))
+  if (!raw.size && tokenToLetter(sampled, n)) {
+    raw.set(tokenToLetter(sampled, n), Math.exp(lpEntry.logprob ?? -1))
     minLog = lpEntry.logprob ?? -1
   }
   if (!raw.size) return null
   const floor = (Number.isFinite(minLog) ? minLog : -20) - 5
-  const logs = letters.map((l) => (raw.has(l) ? Math.log(raw.get(l)) : floor))
+  const logs = Array.from({ length: n }, (_, i) => (raw.has(letterAt(i)) ? Math.log(raw.get(letterAt(i))) : floor))
   const mx = Math.max(...logs)
   const exps = logs.map((x) => Math.exp(x - mx))
   const sum = exps.reduce((a, b) => a + b, 0)
-  const probs = new Map(letters.map((l, i) => [l, exps[i] / sum]))
-  let pred = letters[0]
-  for (const l of letters) if (probs.get(l) > probs.get(pred)) pred = l
-  return { probs, predicted: pred, confidence: probs.get(pred), mergedCase: [...raw.keys()].length < letters.length ? true : undefined }
+  const probs = exps.map((x) => x / sum)
+  let pred = 0
+  for (let i = 1; i < n; i++) if (probs[i] > probs[pred]) pred = i
+  return { probs, predictedIdx: pred, confidence: probs[pred], mergedCase: raw.size < n ? true : undefined }
 }
 
 
@@ -239,8 +317,21 @@ function percentile(sorted, p) {
   return sorted[idx]
 }
 
-function computeMetrics(results, choices) {
-  const valid = results.filter((r) => r.status === 'ok')
+function ece10(confidences, corrects) {
+  const bins = Array.from({ length: 10 }, () => ({ n: 0, conf: 0, correct: 0 }))
+  for (let i = 0; i < confidences.length; i++) {
+    const b = Math.min(9, Math.floor(confidences[i] * 10))
+    bins[b].n++; bins[b].conf += confidences[i]
+    if (corrects[i]) bins[b].correct++
+  }
+  const total = confidences.length || 1
+  let ece = 0
+  bins.forEach((b) => { if (b.n) ece += (b.n / total) * Math.abs(b.correct / b.n - b.conf / b.n) })
+  return { ece, bins }
+}
+
+function computeMetrics(results, choices, confKey = 'confidence') {
+  const valid = results.filter((r) => r.status === 'ok' && typeof r[confKey] === 'number')
   const failed = results.filter((r) => r.status === 'http_error')
   const parseFailed = results.filter((r) => r.status === 'parse_error')
   const correct = valid.filter((r) => r.predicted === r.expected)
@@ -258,17 +349,23 @@ function computeMetrics(results, choices) {
     }
   }
 
-  const bins = Array.from({ length: 10 }, () => ({ n: 0, conf: 0, correct: 0 }))
-  for (const r of valid) {
-    const b = Math.min(9, Math.floor(r.confidence * 10))
-    bins[b].n++; bins[b].conf += r.confidence
-    if (r.predicted === r.expected) bins[b].correct++
-  }
-  let ece = 0
-  bins.forEach((b) => { if (b.n) ece += (b.n / valid.length) * Math.abs(b.correct / b.n - b.conf / b.n) })
+  const f1s = choices.map(([letter]) => {
+    let tp = 0, fp = 0, fn = 0
+    for (const r of valid) {
+      if (r.predicted === letter && r.expected === letter) tp++
+      else if (r.predicted === letter && r.expected !== letter) fp++
+      else if (r.predicted !== letter && r.expected === letter) fn++
+    }
+    const prec = tp + fp ? tp / (tp + fp) : 0
+    const rec = tp + fn ? tp / (tp + fn) : 0
+    return prec + rec ? (2 * prec * rec) / (prec + rec) : 0
+  })
+  const macroF1 = f1s.length ? f1s.reduce((a, b) => a + b, 0) / f1s.length : 0
+
+  const { ece, bins } = ece10(valid.map((r) => r[confKey]), valid.map((r) => r.correct))
 
   const thresholds = [0.7, 0.8, 0.85, 0.9].map((T) => {
-    const covered = valid.filter((r) => r.confidence >= T)
+    const covered = valid.filter((r) => r[confKey] >= T)
     const cCorrect = covered.filter((r) => r.predicted === r.expected).length
     return {
       T,
@@ -279,6 +376,7 @@ function computeMetrics(results, choices) {
   })
 
   const lat = valid.map((r) => r.latencyMs).sort((a, b) => a - b)
+  const callLat = valid.flatMap((r) => r.callLatenciesMs ?? [r.latencyMs]).sort((a, b) => a - b)
   const usage = results.reduce((acc, r) => ({
     prompt: acc.prompt + (r.usage?.prompt_tokens ?? 0),
     completion: acc.completion + (r.usage?.completion_tokens ?? 0),
@@ -290,6 +388,8 @@ function computeMetrics(results, choices) {
     httpFailures: failed.length,
     parseFailures: parseFailed.length,
     accuracy: acc,
+    macroF1,
+    meanConfidence: valid.length ? valid.reduce((a, r) => a + r[confKey], 0) / valid.length : 0,
     perClass: choices.map(([, label]) => {
       const c = perClass.get(label)
       return { label, n: c.n, correct: c.correct, accuracy: c.n ? c.correct / c.n : 0 }
@@ -300,6 +400,7 @@ function computeMetrics(results, choices) {
     bins: bins.map((b, i) => ({ lo: i / 10, hi: (i + 1) / 10, n: b.n, acc: b.n ? b.correct / b.n : 0, avgConf: b.n ? b.conf / b.n : 0 })),
     thresholds,
     latencyMs: { p50: percentile(lat, 50), p95: percentile(lat, 95), mean: lat.length ? lat.reduce((a, b) => a + b, 0) / lat.length : 0 },
+    perCallLatencyMs: { p50: percentile(callLat, 50), p95: percentile(callLat, 95) },
     usage,
     estCostUsd: {
       inputAt002perM: (usage.prompt * 0.02) / 1e6,
@@ -309,24 +410,96 @@ function computeMetrics(results, choices) {
 }
 
 
-async function runNvidiaLogprobs(rows, choices) {
+/**
+ * Temperature scaling fitted on log-prob "logits": p_i ∝ exp(log_i / T).
+ * Grid search minimizing NLL; argmax is invariant so accuracy is unchanged.
+ */
+function softmaxScale(logs, T) {
+  const scaled = logs.map((x) => x / T)
+  const mx = Math.max(...scaled)
+  const exps = scaled.map((x) => Math.exp(x - mx))
+  const sum = exps.reduce((a, b) => a + b, 0)
+  return exps.map((x) => x / sum)
+}
+
+function nllAt(rows, T) {
+  let nll = 0
+  for (const r of rows) {
+    const p = softmaxScale(r.logs, T)[r.expectedIdx] ?? 1e-12
+    nll -= Math.log(Math.max(p, 1e-12))
+  }
+  return nll / rows.length
+}
+
+function fitTemperature(rows) {
+  if (!rows.length) return 1
+  let best = { T: 1, nll: Infinity }
+  for (let T = 0.1; T <= 5.0001; T += 0.02) {
+    const nll = nllAt(rows, T)
+    if (nll < best.nll) best = { T: Math.round(T * 100) / 100, nll }
+  }
+  return best.T
+}
+
+/** 2-fold cross-fit: fit T on one half, apply to the other, then swap. */
+function calibrateCrossFold(results, choices, seedValue) {
+  const valid = results.filter((r) => r.status === 'ok' && Array.isArray(r.logs))
+  if (valid.length < 4) return null
+  const rnd = mulberry32(seedValue)
+  const byLabel = new Map()
+  for (let i = 0; i < valid.length; i++) {
+    const l = valid[i].label
+    if (!byLabel.has(l)) byLabel.set(l, [])
+    byLabel.get(l).push(i)
+  }
+  const folds = [[], []]
+  for (const group of byLabel.values()) {
+    for (let i = group.length - 1; i > 0; i--) {
+      const j = Math.floor(rnd() * (i + 1))
+      ;[group[i], group[j]] = [group[j], group[i]]
+    }
+    group.forEach((idx, k) => folds[k % 2].push(idx))
+  }
+  const foldTemperatures = []
+  for (const [fi, fold] of folds.entries()) {
+    const T = fitTemperature(fold.map((i) => valid[i]))
+    foldTemperatures.push({ fold: fi, n: fold.length, T })
+    for (const i of folds[1 - fi]) {
+      const probs = softmaxScale(valid[i].logs, T)
+      let pred = 0
+      for (let k = 1; k < probs.length; k++) if (probs[k] > probs[pred]) pred = k
+      valid[i].calibratedConfidence = probs[pred]
+    }
+  }
+  const cal = computeMetrics(results, choices, 'calibratedConfidence')
+  return {
+    method: '2-fold cross-fit temperature scaling (fit on fold A -> apply to B, swap)',
+    foldTemperatures,
+    metrics: cal,
+  }
+}
+
+
+async function runNvidiaLogprobs(rows, allRows, choices) {
   const token = loadToken()
   if (!token) {
     console.error('Missing NVIDIA_API_KEY or ~/.config/opencode/secrets/nvidia.token')
     process.exit(1)
   }
   const baseUrl = (process.env.NVIDIA_BASE_URL ?? 'https://integrate.api.nvidia.com/v1').replace(/\/$/, '')
-  const probePrompt = buildPrompt(choices, rows[0].state)
-  const letters = choices.map(([l]) => l)
+  const fewShot = selectFewShot(allRows, rows, choices, fewShotK)
+  if (fewShotK && !fewShot.length) console.warn('[bench] --few-shot requested but pool is empty (limit covers all rows); running without examples')
+  const probePrompt = buildPrompt(choices, rows[0].state, { fewShot })
+  const n = choices.length
 
   let ctx = null
   const attempts = []
   for (const cand of candidateModels()) {
     for (const variant of cand.thinkingOff ? [{ thinkingOff: true }, { thinkingOff: false }] : [{ thinkingOff: false }]) {
-      const r = await chatOnce(baseUrl, token, cand.model, probePrompt, variant)
+      const r = await chatWithRetry({ baseUrl, token, model: cand.model, variant }, probePrompt)
       const lp = r.json?.choices?.[0]?.logprobs?.content?.[0]
       const probs = lp ? extractProbs(choices, lp) : null
-      const ok = r.ok && probs && [...probs.probs.keys()].filter((l) => letters.includes(l) && probs.probs.get(l) > 0).length >= 2
+      const ok = r.ok && probs && probs.probs.filter((p) => p > 0).length >= 2
       attempts.push({ model: cand.model, thinkingOff: variant.thinkingOff ?? false, status: r.status, ms: r.ms, ok: !!ok, error: r.error ?? r.json?.detail ?? undefined })
       console.log(`[probe] ${cand.model}${variant.thinkingOff ? ' (thinking:off)' : ''} -> ${ok ? 'OK' : `fail (HTTP ${r.status}${r.error ? `, ${r.error}` : ''})`}`)
       if (ok) { ctx = { model: cand.model, variant }; break }
@@ -338,42 +511,77 @@ async function runNvidiaLogprobs(rows, choices) {
     for (const a of attempts) console.error(`  - ${a.model} thinkingOff=${a.thinkingOff} HTTP=${a.status} ${a.error ?? ''}`)
     process.exit(2)
   }
-  console.log(`[bench] model=${ctx.model} thinkingOff=${ctx.variant.thinkingOff ?? false} concurrency=${concurrency}`)
+  console.log(`[bench] model=${ctx.model} thinkingOff=${ctx.variant.thinkingOff ?? false} concurrency=${concurrency} permutations=${permutations} few-shot=${fewShot.length}${fewShot.length ? ` (${fewShotK}/class)` : ''}`)
 
+  const labelIdx = new Map(choices.map(([, label], i) => [label, i]))
   const queue = rows.map((row, i) => ({ row, i }))
   const results = new Array(rows.length)
   let done = 0
   async function worker() {
     while (queue.length) {
       const { row, i } = queue.shift()
-      const messages = buildPrompt(choices, row.state)
-      const r = await chatWithRetry({ ...ctx, baseUrl, token }, messages)
-      if (!r.ok) {
-        results[i] = { id: row.id, status: 'http_error', httpStatus: r.status, attempts: r.attempts, latencyMs: r.ms }
-      } else {
-        const ch = r.json?.choices?.[0]
+      const permProbs = Array.from({ length: n }, () => 0)
+      let totalMs = 0
+      let permsUsed = 0
+      const callLatencies = []
+      let usageAcc = { prompt: 0, completion: 0 }
+      let failure = null
+      for (let r = 0; r < permutations && !failure; r++) {
+        if (minDelayMs > 0) await sleep(minDelayMs)
+        const messages = buildPrompt(choices, row.state, { rotation: r, fewShot })
+        const res = await chatWithRetry({ ...ctx, baseUrl, token }, messages)
+        totalMs += res.ms
+        callLatencies.push(res.ms)
+        if (!res.ok) {
+          if (permsUsed === 0) failure = { id: row.id, status: 'http_error', httpStatus: res.status, attempts: res.attempts, latencyMs: totalMs }
+          break
+        }
+        const ch = res.json?.choices?.[0]
         const lp = ch?.logprobs?.content?.[0]
-        const probs = extractProbs(choices, lp)
+        const probs = extractProbs(rotateChoices(choices, r), lp)
         if (!probs) {
-          results[i] = { id: row.id, status: 'parse_error', sampled: lp?.token ?? ch?.message?.content ?? null, latencyMs: r.ms }
-        } else {
-          results[i] = {
-            id: row.id, status: 'ok', label: row.label,
-            expected: row.expected_output, predicted: probs.predicted,
-            correct: probs.predicted === row.expected_output,
-            confidence: probs.confidence, probs: Object.fromEntries(probs.probs),
-            latencyMs: r.ms, usage: r.json?.usage ?? null,
+          // A permutation call whose top-20 logprobs contain no choice letter
+          // (rare prose start). Keep going; drop the row only if none succeed.
+          if (r === permutations - 1 && permsUsed === 0) {
+            failure = { id: row.id, status: 'parse_error', sampled: lp?.token ?? ch?.message?.content ?? null, latencyMs: totalMs }
           }
+          continue
+        }
+        for (let j = 0; j < n; j++) permProbs[(j + r) % n] += probs.probs[j]
+        usageAcc.prompt += res.json?.usage?.prompt_tokens ?? 0
+        usageAcc.completion += res.json?.usage?.completion_tokens ?? 0
+        permsUsed++
+      }
+      if (failure) {
+        results[i] = failure
+      } else {
+        const probsCanon = permProbs.map((p) => p / permsUsed)
+        const logs = probsCanon.map((p) => Math.log(Math.max(p, 1e-12)))
+        let pred = 0
+        for (let k = 1; k < n; k++) if (probsCanon[k] > probsCanon[pred]) pred = k
+        results[i] = {
+          id: row.id, status: 'ok', label: row.label,
+          expected: row.expected_output, predicted: choices[pred][0],
+          predictedLabel: choices[pred][1],
+          correct: choices[pred][0] === row.expected_output,
+          confidence: probsCanon[pred],
+          probs: Object.fromEntries(choices.map(([letter], k) => [letter, probsCanon[k]])),
+          logs,
+          expectedIdx: labelIdx.get(row.label),
+          permsUsed,
+          latencyMs: totalMs, callLatenciesMs: callLatencies,
+          usage: { prompt_tokens: usageAcc.prompt, completion_tokens: usageAcc.completion },
         }
       }
       done++
-      if (done % 10 === 0 || done === rows.length) console.log(`[bench] ${done}/${rows.length} done`)
+      if (done % 10 === 0 || done === rows.length) console.log(`[bench] ${done}/${rows.length} done (x${permutations} perms)`)
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, worker))
 
   const metrics = computeMetrics(results, choices)
-  return { metrics, results, model: ctx.model, thinkingOff: ctx.variant.thinkingOff ?? false, providerAttempts: attempts }
+  const calibration = calibrate ? calibrateCrossFold(results, choices, seed) : null
+  return { metrics, results, model: ctx.model, thinkingOff: ctx.variant.thinkingOff ?? false, providerAttempts: attempts, fewShot, permutations, calibration }
 }
 
 async function runGradiated(_rows, _choices) {
@@ -391,11 +599,11 @@ async function runGradiated(_rows, _choices) {
 }
 
 
-function printTable(name, m) {
+function printTable(name, m, label = '') {
   const pct = (x) => `${(x * 100).toFixed(1)}%`
-  console.log(`\n== ${name} ==`)
-  console.log(`accuracy: ${pct(m.accuracy)}  (valid ${m.valid}/${m.samples}, http-fail ${m.httpFailures}, parse-fail ${m.parseFailures})`)
-  console.log(`ECE(10-bin): ${(m.ece * 100).toFixed(2)}%   latency p50=${m.latencyMs.p50}ms p95=${m.latencyMs.p95}ms`)
+  console.log(`\n== ${name}${label ? ` [${label}]` : ''} ==`)
+  console.log(`accuracy: ${pct(m.accuracy)}  macro-F1: ${pct(m.macroF1)}  meanConf: ${pct(m.meanConfidence)}  (valid ${m.valid}/${m.samples}, http-fail ${m.httpFailures}, parse-fail ${m.parseFailures})`)
+  console.log(`ECE(10-bin): ${(m.ece * 100).toFixed(2)}%   latency/note p50=${m.latencyMs.p50}ms p95=${m.latencyMs.p95}ms   per-call p50=${m.perCallLatencyMs.p50}ms p95=${m.perCallLatencyMs.p95}ms`)
   console.log('per-class:')
   for (const c of m.perClass) console.log(`  ${pct(c.accuracy).padStart(7)}  ${String(c.n).padStart(4)}  ${c.label}`)
   if (m.topConfusions.length) {
@@ -409,16 +617,22 @@ function printTable(name, m) {
 
 
 const rows = loadRows(resolveInput())
+const allRows = rows
 const choices = choiceMap(rows)
 const sample = stratifiedSample(rows, limit)
-console.log(`[bench] dataset=${basename(resolveInput())} rows=${rows.length} sampled=${sample.length} classes=${choices.length} provider=${provider}`)
+console.log(`[bench] dataset=${basename(resolveInput())} rows=${rows.length} sampled=${sample.length} classes=${choices.length} provider=${provider} perms=${permutations} few-shot=${fewShotK} calibrate=${calibrate}`)
 
 let out
-if (provider === 'nvidia-logprobs') out = await runNvidiaLogprobs(sample, choices)
+if (provider === 'nvidia-logprobs') out = await runNvidiaLogprobs(sample, allRows, choices)
 else if (provider === 'gradiated') await runGradiated(sample, choices)
 else { console.error(`Unknown provider: ${provider}`); process.exit(1) }
 
-printTable(basename(resolveInput()), out.metrics)
+printTable(basename(resolveInput()), out.metrics, 'raw')
+if (out.calibration) {
+  console.log(`[calibration] ${out.calibration.method}`)
+  for (const f of out.calibration.foldTemperatures) console.log(`  fold ${f.fold} (n=${f.n}) -> T=${f.T}`)
+  printTable(basename(resolveInput()), out.calibration.metrics, `calibrated (T=${out.calibration.foldTemperatures.map((f) => f.T).join('/')})`)
+}
 const summary = {
   runAt: new Date().toISOString(),
   dataset: resolveInput(),
@@ -428,12 +642,21 @@ const summary = {
   model: out.model,
   thinkingOff: out.thinkingOff ?? null,
   sampled: sample.length,
+  permutations: out.permutations ?? permutations,
+  fewShot: { k: fewShotK, examples: out.fewShot ?? [] },
+  calibration: out.calibration ? {
+    method: out.calibration.method,
+    foldTemperatures: out.calibration.foldTemperatures,
+    metrics: out.calibration.metrics,
+  } : null,
   classOrder: Object.fromEntries(choices),
   metrics: out.metrics,
   providerAttempts: out.providerAttempts,
   rows: out.results,
 }
-const outPath = outArg && outArg !== true ? outArg : `${resolveInput()}.bench-${provider}.json`
+const outPath = outArg && outArg !== true
+  ? outArg
+  : `${resolveInput()}.bench-${provider}${runLabel ? `-${runLabel}` : ''}.json`
 mkdirSync(dirname(outPath), { recursive: true })
 writeFileSync(outPath, JSON.stringify(summary, null, 2))
 console.log(`[bench] wrote summary -> ${outPath}`)
