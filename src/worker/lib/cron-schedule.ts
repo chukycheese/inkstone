@@ -14,7 +14,9 @@
  * - Everything else is not minute-critical and runs twice a day, at 01:00 and
  *   13:00 UTC (10:00 and 22:00 KST). The Inbox enrich backfill also self-caps
  *   to one small batch per UTC day (CKCZ-17).
- * Vocab pushes are not gated at all: their KST slots need minute punctuality.
+ * Vocab pushes and workout reminders keep their own KST slot gating in
+ * push-window.ts: a tick runs them only while a configured slot is inside its
+ * send window, so their KST punctuality is unchanged.
  */
 
 export const HOURLY_CRON = '0 * * * *'
