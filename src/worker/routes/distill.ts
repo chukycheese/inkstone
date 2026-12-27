@@ -14,6 +14,7 @@ import { DATABASE_STATE_KEY } from '../db/schema'
 import { resolveCaptureUserId } from './capture'
 import { notifyDistillComplete } from './push'
 import { getPushTriggers } from '../lib/push-trigger-settings'
+import { predictFolderShadow } from '../lib/folder-classifier'
 
 export const distillRoutes = new Hono<AppBindings>()
 
@@ -323,6 +324,8 @@ async function distillOne(
       }
     }
     await enqueueNoteIndex(context.env.DB, context.userId, row.id, 'embed')
+    // Shadow-only folder suggestion (Phase 1): records app_meta, never moves anything.
+    context.executionCtx.waitUntil(predictFolderShadow(context.env, context.userId, { noteId: row.id, title: row.title, content: note.content }))
     return { ok: true, note_id: row.id, title: row.title, bytes: note.content.length }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

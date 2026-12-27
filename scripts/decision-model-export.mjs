@@ -9,9 +9,14 @@
 // never be committed. Each row: { id, title, state, label, task, expected_output }.
 //
 // Usage:
-//   node scripts/decision-model-export.mjs [--out-dir /tmp/decision-model-eval]
+//   node scripts/decision-model-export.mjs --user-id <id> [--out-dir /tmp/decision-model-eval]
 //        [--source d1|api] [--dry-run] [--limit N] [--min-class-size 5]
 //        [--exclude "00 Inbox,99 Archive"] [--state-chars 1200]
+//   node scripts/decision-model-export.mjs            # prints per-account counts, exports nothing
+//   node scripts/decision-model-export.mjs --all-users  # old mixed-account behaviour
+//
+// Production D1 holds multiple accounts; training and inference must stay
+// per-user, so exports are single-account by default.
 //   # API fallback (when wrangler auth is unavailable):
 //   node scripts/decision-model-export.mjs --source api --base http://localhost:7712 --token ink_...
 
@@ -33,8 +38,33 @@ const limit = Number(arg('limit', 0)) || 0
 const minClassSize = Number(arg('min-class-size', 5)) || 0
 const stateChars = Number(arg('state-chars', 1200)) || 1200
 const excludeArg = String(arg('exclude', '') || '')
+const userIdArg = arg('user-id')
+const allUsers = has('all-users')
 const base = String(arg('base', process.env.INKSTONE_BASE ?? 'http://localhost:7712')).replace(/\/$/, '')
 const token = arg('token') ?? process.env.INKSTONE_API_TOKEN ?? ''
+
+const USER_ID_RE = /^[A-Za-z0-9_.:@-]{1,128}$/
+
+function resolveUserId() {
+  if (userIdArg === undefined || userIdArg === false) return null
+  const id = String(userIdArg)
+  if (!USER_ID_RE.test(id)) {
+    console.error(`[export] --user-id must match ${USER_ID_RE} (got ${JSON.stringify(id.slice(0, 32))})`)
+    process.exit(1)
+  }
+  return id
+}
+const userId = resolveUserId()
+
+/** Read-only per-account row counts so the caller picks a user_id explicitly. */
+async function printAccountSummary() {
+  console.log('[export] no --user-id given; production D1 has multiple accounts')
+  const counts = await runD1(
+    'SELECT user_id, COUNT(*) AS n FROM notes WHERE deleted_at IS NULL AND is_archived = 0 GROUP BY user_id ORDER BY n DESC',
+  )
+  for (const row of counts) console.log(`  ${String(row.n).padStart(6)}  ${row.user_id}`)
+  console.log('[export] re-run with --user-id <id> for one account, or --all-users to mix accounts')
+}
 
 const L1_CLASSES = ['01 Concepts', '02 Papers', '05 Resources', '07 Body', '10 English', '99 Logs']
 const L2_CLASSES = ['전신교정', '골반·허리', '목·어깨', '스트레칭·회복', '하체·코어', '관절·말단', '혼합']
@@ -109,21 +139,23 @@ async function runD1(sql) {
 }
 
 async function fetchFromD1() {
-  console.log('[export] querying remote D1 (read-only SELECT)...')
+  const scope = userId ? ` AND user_id = '${userId}'` : ''
+  console.log(`[export] querying remote D1 (read-only SELECT, account=${userId ?? 'ALL'})...`)
   const noteRows = await runD1([
-    'SELECT n.id, n.title, substr(n.content, 1, 2000) AS content_head,',
+    'SELECT n.id, n.user_id, n.title, substr(n.content, 1, 2000) AS content_head,',
     '  n.folder_id, f.parent_id, f.name AS folder_name',
     'FROM notes n LEFT JOIN folders f ON f.id = n.folder_id',
-    'WHERE n.deleted_at IS NULL AND n.is_archived = 0',
+    `WHERE n.deleted_at IS NULL AND n.is_archived = 0${scope}`,
     'ORDER BY n.updated_at DESC',
   ].join(' '))
-  const folderRows = await runD1('SELECT id, parent_id, name FROM folders')
+  const folderRows = await runD1(userId ? `SELECT id, parent_id, name FROM folders WHERE user_id = '${userId}'` : 'SELECT id, parent_id, name FROM folders')
   console.log(`[export] D1 rows: ${noteRows.length} notes, ${folderRows.length} folders`)
   const folderById = new Map(folderRows.map((f) => [f.id, { name: f.name, parentId: f.parent_id }]))
   return {
     folderById,
     rows: noteRows.map((r) => ({
       id: r.id,
+      userId: r.user_id,
       title: r.title ?? '',
       content: r.content_head ?? '',
       folderId: r.folder_id,
@@ -137,6 +169,7 @@ async function fetchFromApi() {
     console.error('Missing --token or INKSTONE_API_TOKEN (ink_...) for --source api')
     process.exit(1)
   }
+  if (userId) console.log(`[export] note: --source api is token-scoped; --user-id ${userId} is recorded but not used as a filter`)
   const H = { Authorization: `Bearer ${token}` }
   const j = async (url) => {
     const res = await fetch(url, { headers: H })
@@ -204,6 +237,7 @@ function classify(rows, classes, mode, folderById) {
     if (!state.trim()) { bump('empty state after cleaning', label); continue }
     kept.push({
       id: r.id,
+      user_id: r.userId ?? null,
       title: r.title,
       state,
       label,
@@ -262,6 +296,10 @@ function printReport(name, { counts, excluded }, classes) {
 
 const excludedClasses = new Set(excludeArg.split(',').map((s) => s.trim()).filter(Boolean))
 const L1_CLASSES_EFFECTIVE = L1_CLASSES.filter((c) => !excludedClasses.has(c))
+if (!userId && !allUsers && source !== 'api') {
+  await printAccountSummary()
+  process.exit(1)
+}
 const { folderById, rows } = source === 'api' ? await fetchFromApi() : await fetchFromD1()
 const l1 = classify(rows, L1_CLASSES_EFFECTIVE, 'l1', folderById)
 const l2 = classify(rows, L2_CLASSES.filter((c) => !excludedClasses.has(c)), 'l2', folderById)
