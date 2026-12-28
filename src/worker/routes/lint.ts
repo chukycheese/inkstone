@@ -23,7 +23,7 @@ const LINT_BROKEN_MIN_CAPTURE_CHARS = 800
 const LINT_DAILY_META_KEY = 'lint:last_cron_day'
 const LINT_REPORT_TITLE_PREFIX = 'LLM Wiki Lint Report'
 const LINT_REPORT_TITLE_LIKE = `${LINT_REPORT_TITLE_PREFIX}%`
-const LINT_LOGS_FOLDER_NAME = '99 Logs'
+const LINT_LOGS_FOLDER_NAME = '98 Logs'
 // Markers live in the note head (see wiki-markers.ts), so a short head slice is
 // all the trust scan ever reads — giant notes are never pulled in full.
 const TRUST_HEAD_CHARS = 700

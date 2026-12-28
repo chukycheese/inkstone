@@ -21,8 +21,8 @@ const HEAD_CHARS = 700
 const REPORT_TITLE_LIKE = 'LLM Wiki Lint Report%'
 
 // Daily lint reports pile up in this folder, so its count is noise for a map
-// of knowledge; it renders compressed as `99 Logs N (lint)`.
-const LOGS_FOLDER_NAME = '99 Logs'
+// of knowledge; it renders compressed as `98 Logs N (lint)`.
+const LOGS_FOLDER_NAME = '98 Logs'
 
 // Raw captures that were distilled carry this marker in their head; matching
 // it raw mirrors the SQL `instr` prefilter lint uses for the same purpose.
