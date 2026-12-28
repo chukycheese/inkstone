@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { Env } from '../env'
 import { ApiError } from '../lib/errors'
 import { isValidId } from '../lib/id'
+import { buildWikiIndex } from '../lib/wiki-index'
 import {
   fetchMcpNote,
   getMcpNoteContext,
@@ -242,6 +243,18 @@ export function createInkstoneMcpServer(options: InkstoneMcpServerOptions): McpS
       note_id,
       limit,
     )),
+  )
+
+  server.registerTool(
+    'get_wiki_index',
+    {
+      title: 'Get wiki index',
+      description: 'Return a ~500-token root index of the wiki: note counts by folder, trust split, hub notes, and recently distilled/verified entry points. Read this before broad exploration.',
+      inputSchema: z.object({}),
+      outputSchema: generalOutputSchema,
+      annotations: readOnlyAnnotations(),
+    },
+    async (_input, ctx) => customTool(ctx, options, () => buildWikiIndex(options.env.DB, options.auth.userId)),
   )
 
   server.registerTool(

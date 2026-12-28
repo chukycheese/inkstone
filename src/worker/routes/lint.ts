@@ -71,6 +71,19 @@ export interface DeprecatedSummary {
   chains: DeprecatedChain[]
 }
 
+/** One `> edge:` relation whose target title matches no note (issue #32). */
+export interface BrokenEdgeIssue {
+  note_id: string
+  title: string
+  type: string
+  target: string
+}
+
+export interface EdgeSummary {
+  total: number
+  broken: BrokenEdgeIssue[]
+}
+
 export interface LintReport {
   generated_at: number
   total_notes: number
@@ -86,6 +99,7 @@ export interface LintReport {
   trust_stale: StaleVerification[]
   trust_stale_total: number
   deprecated: DeprecatedSummary
+  edges: EdgeSummary
   ai_budget: { day: string; used: number; cap: number; remaining: number }
   search_budget: { day: string; used: number; cap: number; remaining: number }
   sync_polls: { day: string; count: number }
@@ -148,7 +162,7 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     ).bind(userId, LINT_REPORT_TITLE_LIKE).all<{ title: string; n: number }>(),
   ])
 
-  const [budgetUsed, budgetCap, searchUsed, searchCap, syncPolls, trust, deprecated] = await Promise.all([
+  const [budgetUsed, budgetCap, searchUsed, searchCap, syncPolls, trust, deprecated, edges] = await Promise.all([
     getAiBudgetUsage(db, userId, day),
     getAiBudgetCap(db),
     getSearchBudgetUsage(db, userId, day),
@@ -156,6 +170,7 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     getSyncPollUsage(db, userId, day),
     scanTrust(db, userId),
     scanDeprecated(db, userId),
+    scanEdges(db, userId),
   ])
 
   return {
@@ -191,6 +206,7 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
     trust_stale: trust.stale,
     trust_stale_total: trust.staleTotal,
     deprecated,
+    edges,
     ai_budget: {
       day,
       used: budgetUsed,
@@ -213,6 +229,11 @@ export async function lintWiki(db: D1Database, userId: string): Promise<LintRepo
 // scanned rows, so beyond it the number reads low — same bounded-scan
 // compromise the trust sample makes.
 const DEPRECATED_SCAN_LIMIT = 200
+
+// Same bounded-scan compromise as the deprecated scan, for `> edge:` relations.
+const EDGE_SCAN_LIMIT = 200
+// Broken edge targets are a sample: the count line stays honest, the list stops.
+const BROKEN_EDGE_SAMPLE = 25
 
 interface DeprecatedScanRow {
   id: string
@@ -287,6 +308,48 @@ export async function scanDeprecated(db: D1Database, userId: string): Promise<De
   }
 
   walkChains(nodes, summary)
+  return summary
+}
+
+const EDGE_MARKER_PREFIX = '> edge:'
+
+/**
+ * Epistemic-edge audit for the lint report (issue #32): counts the `> edge:`
+ * relations the wiki declares and lists targets no note carries. Plain SQL +
+ * the shared parser — no LLM. The `instr` prefilter keeps a wiki without
+ * edges at one cheap head scan; totals beyond the scan cap read low, the
+ * broken list is a bounded sample, mirroring the deprecated scan.
+ */
+export async function scanEdges(db: D1Database, userId: string): Promise<EdgeSummary> {
+  const [titles, candidates] = await Promise.all([
+    db.prepare(
+      `SELECT title FROM notes WHERE user_id = ?1 AND deleted_at IS NULL`,
+    ).bind(userId).all<{ title: string }>(),
+    db.prepare(
+      `SELECT id, title, substr(content, 1, ?2) AS head FROM notes
+        WHERE user_id = ?1 AND deleted_at IS NULL
+          AND title NOT LIKE ?3
+          AND instr(substr(content, 1, ?2), ?4) > 0
+        ORDER BY updated_at DESC LIMIT ?5`,
+    ).bind(userId, TRUST_HEAD_CHARS, LINT_REPORT_TITLE_LIKE, EDGE_MARKER_PREFIX, EDGE_SCAN_LIMIT)
+      .all<{ id: string; title: string; head: string }>(),
+  ])
+  const known = new Set<string>()
+  for (const row of titles.results) {
+    const key = normalizeLinkKey(row.title)
+    if (key) known.add(key)
+  }
+
+  const summary: EdgeSummary = { total: 0, broken: [] }
+  for (const row of candidates.results) {
+    for (const edge of parseWikiMarkers(row.head).edges) {
+      summary.total++
+      const targetKey = normalizeLinkKey(edge.target)
+      if (targetKey && !known.has(targetKey) && summary.broken.length < BROKEN_EDGE_SAMPLE) {
+        summary.broken.push({ note_id: row.id, title: row.title, type: edge.type, target: edge.target })
+      }
+    }
+  }
   return summary
 }
 
@@ -573,6 +636,13 @@ export function renderReportMarkdown(report: LintReport): string {
   if (dep.chains.length) {
     lines.push('', `### 다단계 대체 체인 — ${dep.chains.length}건`)
     lines.push('', ...dep.chains.map((c) => `- ${c.path.map((t) => reportLink(t)).join(' → ')} (최종 현행: ${c.path.at(-1) ? reportLink(c.path.at(-1)!) : ''})`))
+  }
+
+  if (report.edges.broken.length) {
+    // Broken edge targets have no note behind them, so they stay plain text
+    // like the unresolved-link backlog above.
+    lines.push('', `## 깨진 엣지 대상 (edge) — ${report.edges.broken.length}건 (전체 엣지 ${report.edges.total})`)
+    lines.push('', ...report.edges.broken.map((n) => `- ${reportLink(n.title)} — ${n.type} → 대상 없음: ${oneLine(n.target)}`))
   }
 
   lines.push('', `## AI 예산 사용량 (Workers AI, ${report.ai_budget.day} UTC)`)

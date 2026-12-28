@@ -4,6 +4,7 @@ import {
   pendingDistillLength,
   renderReportMarkdown,
   scanDeprecated,
+  scanEdges,
   scanTrust,
   type LintReport,
 } from './lint'
@@ -46,6 +47,7 @@ function reportWith(orphans: Array<{ note_id: string; title: string; updated_at:
     trust_stale: [],
     trust_stale_total: 0,
     deprecated: { total: 0, broken: [], self_loops: [], cycles: [], chains: [] },
+    edges: { total: 0, broken: [] },
     ai_budget: { day: '2026-11-19', used: 0, cap: 30, remaining: 30 },
     search_budget: { day: '2026-11-19', used: 0, cap: 500, remaining: 500 },
     sync_polls: { day: '2026-11-19', count: 0 },
@@ -192,10 +194,10 @@ describe('scanTrust (issue #30)', () => {
   })
 })
 
-// Minimal D1 stand-in for scanDeprecated: the title scan and the deprecated
-// candidate scan (recognisable by its substr/instr prefilter) are answered
-// from two canned row lists.
-function createDeprecatedDb(
+// Minimal D1 stand-in for the report scans: the title scan and the candidate
+// scan (recognisable by its substr/instr prefilter) are answered from two
+// canned row lists. Shared by the deprecated and edge scan tests.
+function createScanDb(
   titles: Array<{ id: string; title: string }>,
   candidates: Array<{ id: string; title: string; head: string }>,
 ) {
@@ -225,7 +227,7 @@ describe('scanDeprecated (issue #31)', () => {
   const titles = (names: string[]) => names.map((title, i) => ({ id: `n${i}`, title }))
 
   it('counts deprecated notes and leaves healthy replacements alone', async () => {
-    const db = createDeprecatedDb(titles(['Old note', 'New note']), [
+    const db = createScanDb(titles(['Old note', 'New note']), [
       { id: 'n0', title: 'Old note', head: deprecatedHead('New note') },
     ])
     const summary = await scanDeprecated(db, 'u1')
@@ -233,7 +235,7 @@ describe('scanDeprecated (issue #31)', () => {
   })
 
   it('flags broken targets whose title no note carries', async () => {
-    const db = createDeprecatedDb(titles(['Old note']), [
+    const db = createScanDb(titles(['Old note']), [
       { id: 'n0', title: 'Old note', head: deprecatedHead('Missing note') },
     ])
     const summary = await scanDeprecated(db, 'u1')
@@ -242,7 +244,7 @@ describe('scanDeprecated (issue #31)', () => {
   })
 
   it('matches targets case- and space-insensitively like wikilinks do', async () => {
-    const db = createDeprecatedDb(titles(['Semantic Layer']), [
+    const db = createScanDb(titles(['Semantic Layer']), [
       { id: 'n0', title: 'Old note', head: deprecatedHead('semantic  layer') },
     ])
     const summary = await scanDeprecated(db, 'u1')
@@ -251,7 +253,7 @@ describe('scanDeprecated (issue #31)', () => {
   })
 
   it('flags a note that names itself as its own replacement', async () => {
-    const db = createDeprecatedDb(titles(['Loop note']), [
+    const db = createScanDb(titles(['Loop note']), [
       { id: 'n0', title: 'Loop note', head: deprecatedHead('loop NOTE') },
     ])
     const summary = await scanDeprecated(db, 'u1')
@@ -261,7 +263,7 @@ describe('scanDeprecated (issue #31)', () => {
   })
 
   it('detects a two-note cycle once, from either end', async () => {
-    const db = createDeprecatedDb(titles(['A', 'B']), [
+    const db = createScanDb(titles(['A', 'B']), [
       { id: 'n0', title: 'A', head: deprecatedHead('B') },
       { id: 'n1', title: 'B', head: deprecatedHead('A') },
     ])
@@ -272,7 +274,7 @@ describe('scanDeprecated (issue #31)', () => {
   })
 
   it('reports a multi-hop chain from its head with the current note last', async () => {
-    const db = createDeprecatedDb(titles(['A', 'B', 'C']), [
+    const db = createScanDb(titles(['A', 'B', 'C']), [
       { id: 'n0', title: 'A', head: deprecatedHead('B') },
       { id: 'n1', title: 'B', head: deprecatedHead('C') },
       { id: 'n2', title: 'C', head: '> status: distilled' },
@@ -284,7 +286,7 @@ describe('scanDeprecated (issue #31)', () => {
   })
 
   it('stops a chain at a deprecated note without a target and never flags single hops', async () => {
-    const db = createDeprecatedDb(titles(['A', 'B', 'C']), [
+    const db = createScanDb(titles(['A', 'B', 'C']), [
       { id: 'n0', title: 'A', head: deprecatedHead('B') },
       { id: 'n1', title: 'B', head: deprecatedHead('C') },
       { id: 'n2', title: 'C', head: deprecatedHead(null) },
@@ -294,12 +296,76 @@ describe('scanDeprecated (issue #31)', () => {
   })
 
   it('does not count fenced marker documentation as deprecated', async () => {
-    const db = createDeprecatedDb(titles(['Docs']), [
+    const db = createScanDb(titles(['Docs']), [
       { id: 'n0', title: 'Docs', head: '# 마커 규율\n\n```markdown\n> status: deprecated\n> superseded_by: [[A]]\n```' },
     ])
     const summary = await scanDeprecated(db, 'u1')
     expect(summary.total).toBe(0)
     expect(summary.broken).toEqual([])
+  })
+})
+
+const edgeHead = (markers: string[]) => `## Wiki\n\n${markers.join('\n')}`
+
+describe('scanEdges (issue #32)', () => {
+  it('counts declared edges and leaves healthy targets alone', async () => {
+    const db = createScanDb([{ id: 'n0', title: 'Old note' }, { id: 'n1', title: 'New note' }], [
+      { id: 'n0', title: 'Old note', head: edgeHead(['> edge: SUPERSEDES [[New note]]']) },
+    ])
+    expect(await scanEdges(db, 'u1')).toEqual({ total: 1, broken: [] })
+  })
+
+  it('adds the derived SUPERSEDES edge when a superseded_by rides along', async () => {
+    const db = createScanDb([{ id: 'n0', title: 'Old note' }, { id: 'n1', title: 'New note' }], [
+      { id: 'n0', title: 'Old note', head: edgeHead(['> edge: COMPLEMENTS [[New note]]', '> superseded_by: [[New note]]']) },
+    ])
+    expect(await scanEdges(db, 'u1')).toEqual({ total: 2, broken: [] })
+  })
+
+  it('lists broken targets as a sample with type and target', async () => {
+    const db = createScanDb([{ id: 'n0', title: 'Old note' }], [
+      {
+        id: 'n0',
+        title: 'Old note',
+        head: edgeHead(['> edge: EXTENDS [[Missing note]]', '> edge: CONTRADICTS [[ Ghost ]]', '> superseded_by: [[Nowhere]]']),
+      },
+    ])
+    const summary = await scanEdges(db, 'u1')
+    expect(summary.total).toBe(3)
+    expect(summary.broken).toEqual([
+      { note_id: 'n0', title: 'Old note', type: 'EXTENDS', target: 'Missing note' },
+      { note_id: 'n0', title: 'Old note', type: 'CONTRADICTS', target: 'Ghost' },
+      { note_id: 'n0', title: 'Old note', type: 'SUPERSEDES', target: 'Nowhere' },
+    ])
+  })
+
+  it('matches targets case- and space-insensitively like wikilinks do', async () => {
+    const db = createScanDb([{ id: 'n1', title: 'Semantic Layer' }], [
+      { id: 'n0', title: 'Old note', head: edgeHead(['> edge: CORROBORATES [[semantic  layer]]']) },
+    ])
+    const summary = await scanEdges(db, 'u1')
+    expect(summary).toEqual({ total: 1, broken: [] })
+  })
+
+  it('does not count fenced marker documentation as edges', async () => {
+    const db = createScanDb([{ id: 'n0', title: 'Docs' }], [
+      { id: 'n0', title: 'Docs', head: '# 규율\n\n```markdown\n> edge: EXTENDS [[A]]\n```' },
+    ])
+    expect(await scanEdges(db, 'u1')).toEqual({ total: 0, broken: [] })
+  })
+})
+
+describe('renderReportMarkdown broken edge section (issue #32)', () => {
+  it('renders the broken edge targets with their relation type', () => {
+    const report = reportWith([])
+    report.edges = { total: 2, broken: [{ note_id: 'n1', title: 'The product loop', type: 'EXTENDS', target: 'Missing note' }] }
+    const markdown = renderReportMarkdown(report)
+    expect(markdown).toContain('## 깨진 엣지 대상 (edge) — 1건 (전체 엣지 2)')
+    expect(markdown).toContain('- [[The product loop]] — EXTENDS → 대상 없음: Missing note')
+  })
+
+  it('omits the section entirely for a wiki without broken edges', () => {
+    expect(renderReportMarkdown(reportWith([]))).not.toContain('깨진 엣지 대상')
   })
 })
 
