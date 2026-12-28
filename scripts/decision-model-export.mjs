@@ -66,7 +66,7 @@ async function printAccountSummary() {
   console.log('[export] re-run with --user-id <id> for one account, or --all-users to mix accounts')
 }
 
-const L1_CLASSES = ['01 Concepts', '02 Papers', '05 Resources', '07 Body', '10 English', '99 Logs']
+const L1_CLASSES = ['01 Concepts', '02 Papers', '05 Resources', '07 Body', '10 English', '98 Logs']
 const L2_CLASSES = ['전신교정', '골반·허리', '목·어깨', '스트레칭·회복', '하체·코어', '관절·말단', '혼합']
 const ALWAYS_EXCLUDED = new Set(['00 Inbox', '99 Archive', '09 Archive'])
 

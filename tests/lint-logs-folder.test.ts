@@ -63,7 +63,7 @@ interface FolderRow {
 function logsFolders(): FolderRow[] {
   return db.db.prepare(
     `SELECT id, name, parent_id, position FROM folders
-      WHERE user_id = ? AND lower(name) = '99 logs' AND deleted_at IS NULL`,
+      WHERE user_id = ? AND lower(name) = '98 logs' AND deleted_at IS NULL`,
   ).all(USER) as unknown as FolderRow[]
 }
 
@@ -99,7 +99,7 @@ afterEach(() => {
 })
 
 describe('ensureLintLogsFolderId', () => {
-  it('creates 99 Logs on first use and reuses it afterwards', async () => {
+  it('creates 98 Logs on first use and reuses it afterwards', async () => {
     const context = makeWriteContext()
 
     const created = await ensureLintLogsFolderId(context)
@@ -107,7 +107,7 @@ describe('ensureLintLogsFolderId', () => {
     expect(created).toBeTruthy()
     const folders = logsFolders()
     expect(folders).toHaveLength(1)
-    expect(folders[0]).toMatchObject({ id: created, name: '99 Logs', parent_id: null })
+    expect(folders[0]).toMatchObject({ id: created, name: '98 Logs', parent_id: null })
     // Positioned after the existing top-level siblings (00 Inbox 0, 02 Papers 1000).
     expect(folders[0]!.position).toBe(2000)
     const change = db.db.prepare(
@@ -119,8 +119,8 @@ describe('ensureLintLogsFolderId', () => {
     expect(logsFolders()).toHaveLength(1)
   })
 
-  it('reuses an existing 99 Logs folder regardless of name casing', async () => {
-    seedFolder(LOGS, '99 logs', 3000)
+  it('reuses an existing 98 Logs folder regardless of name casing', async () => {
+    seedFolder(LOGS, '98 logs', 3000)
 
     const found = await ensureLintLogsFolderId(makeWriteContext())
 
@@ -137,7 +137,7 @@ describe('ensureLintLogsFolderId', () => {
 })
 
 describe('runWikiLint cron folder', () => {
-  it('saves the daily report into an auto-created 99 Logs folder', async () => {
+  it('saves the daily report into an auto-created 98 Logs folder', async () => {
     const result = await runWikiLint(makeEnv(), executionCtx())
 
     expect(result).toEqual({ reports: 1, limited: false })
@@ -159,8 +159,8 @@ describe('runWikiLint cron folder', () => {
     expect(reportNotes()).toHaveLength(1)
   })
 
-  it('reuses an existing 99 Logs folder on cron', async () => {
-    seedFolder(LOGS, '99 Logs', 2000)
+  it('reuses an existing 98 Logs folder on cron', async () => {
+    seedFolder(LOGS, '98 Logs', 2000)
 
     const result = await runWikiLint(makeEnv(), executionCtx())
 
@@ -183,7 +183,7 @@ describe('POST /api/lint folder', () => {
     return app.fetch(req, makeEnv(), executionCtx())
   }
 
-  it('saves into an auto-created 99 Logs folder when folder_id is omitted', async () => {
+  it('saves into an auto-created 98 Logs folder when folder_id is omitted', async () => {
     const res = await postLint({ save: true })
 
     expect(res.status).toBe(200)
@@ -197,7 +197,7 @@ describe('POST /api/lint folder', () => {
     expect(reports[0]!.id).toBe(json.saved!.id)
   })
 
-  it('honors an explicit folder_id and does not create 99 Logs', async () => {
+  it('honors an explicit folder_id and does not create 98 Logs', async () => {
     const res = await postLint({ save: true, folder_id: PAPERS })
 
     expect(res.status).toBe(200)

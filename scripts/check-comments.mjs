@@ -481,7 +481,7 @@ const allowed = new Map([
     "// Lint reports are derived snapshots, not knowledge; the index skips them the",
     "// same way the lint trust scan does.",
     "// Daily lint reports pile up in this folder, so its count is noise for a map",
-    "// of knowledge; it renders compressed as `99 Logs N (lint)`.",
+    "// of knowledge; it renders compressed as `98 Logs N (lint)`.",
     "// Raw captures that were distilled carry this marker in their head; matching",
     "// it raw mirrors the SQL `instr` prefilter lint uses for the same purpose.",
     "/**\n * Builds the ~500-token root index: total note count, trust split, per-folder\n * counts (empty folders listed separately, the logs folder compressed), hub\n * notes ranked by link degree, and the most recently distilled / verified\n * notes as entry points. Everything is derived from counts, a bounded head\n * scan, and link aggregates — never from note bodies or model calls.\n */",
