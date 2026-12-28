@@ -15,7 +15,7 @@ import { resolveCaptureUserId } from './capture'
 import { notifyDistillComplete } from './push'
 import { getPushTriggers } from '../lib/push-trigger-settings'
 import { predictFolderShadow } from '../lib/folder-classifier'
-import { DEFAULT_TRUST_MARKER } from '../lib/wiki-markers'
+import { DEFAULT_TRUST_MARKER, parseWikiMarkers } from '../lib/wiki-markers'
 
 export const distillRoutes = new Hono<AppBindings>()
 
@@ -36,7 +36,7 @@ export interface DistillResult {
   reason?: string
 }
 
-interface DistillCandidateRow {
+export interface DistillCandidateRow {
   id: string
   title: string
   content: string
@@ -243,9 +243,14 @@ async function selectDistillCandidates(
 }
 
 // Returns a human-readable reason when a note must NOT be distilled, else null.
-function gateCandidate(row: DistillCandidateRow, refresh = false): string | null {
+export function gateCandidate(row: DistillCandidateRow, refresh = false): string | null {
   const content = row.content ?? ''
   if (content.length <= 800) return 'note content is too short to distill'
+  // Deprecated notes preserve their replacement history (issue #31): the body
+  // must never be rewritten by distill or refresh, so this gate runs before
+  // the distilled/refresh checks. Parsed, not `.includes()`, so a note merely
+  // documenting the marker inside a code fence is not mistaken for deprecated.
+  if (parseWikiMarkers(content).deprecated) return 'note is deprecated (superseded by another note)'
   if (content.includes(DISTILL_MARKER)) return refresh ? null : 'note is already distilled'
   if (!content.includes(DISTILL_SOURCE_MARKER)) return 'note is not a raw capture (no Markdown Content source)'
   const body = extractDistillBody(content)

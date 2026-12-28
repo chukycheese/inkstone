@@ -5,6 +5,7 @@ import { NOTE_COLUMNS, NOTE_COLUMNS_FULL, toNote, toNoteSummary, type NoteRow } 
 import type { Env } from '../env'
 import { ApiError } from '../lib/errors'
 import { isValidId } from '../lib/id'
+import { parseWikiMarkers } from '../lib/wiki-markers'
 import { tryConsumeSearchBudgetCall } from '../lib/search-budget'
 import { noteAccessSql } from '../db/shared'
 import { searchUserNotes } from '../routes/search'
@@ -288,6 +289,10 @@ export async function readMcpNote(
     note_id: note.id,
     title: note.title,
     url: noteUrl(origin, note.id),
+    // Deprecated notes (issue #31): surface the replacement so agents do not
+    // cite superseded knowledge as current. Absent entirely for live notes,
+    // so existing consumers see no shape change.
+    ...deprecationHint(note.content),
     rev: note.rev,
     content: sliceText(note.content, start, pageEnd),
     start_offset: start,
@@ -344,6 +349,9 @@ export async function getMcpNoteContext(
       tags: note.tags,
       rev: note.rev,
       updated_at: new Date(note.updatedAt).toISOString(),
+      // Deprecated notes (issue #31): point at the replacement so agents do
+      // not treat superseded knowledge as current. Absent for live notes.
+      ...deprecationHint(note.content),
     },
     outline: buildOutline(note.content),
     outgoing: outgoing.map((row) => ({
@@ -483,6 +491,19 @@ export async function listMcpTags(db: D1Database, userId: string, limit = 100): 
     note_count: number
   }>()
   return { tags: results }
+}
+
+/**
+ * Deprecated-note hint fields for MCP read responses (issue #31): empty for
+ * live notes (the keys are absent, not false/null) and `{ deprecated: true,
+ * superseded_by: <title | null> }` once the note head carries
+ * `> status: deprecated`. Parsing is the shared head-window parser, so fenced
+ * marker examples in prose never trigger the hint.
+ */
+function deprecationHint(content: string): { deprecated?: true; superseded_by?: string | null } {
+  const markers = parseWikiMarkers(content)
+  if (!markers.deprecated) return {}
+  return { deprecated: true, superseded_by: markers.supersededBy }
 }
 
 export function buildOutline(content: string): NoteOutlineItem[] {

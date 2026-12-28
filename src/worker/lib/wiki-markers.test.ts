@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_TRUST_MARKER, isStaleVerification, parseWikiMarkers } from './wiki-markers'
+import { DEFAULT_TRUST_MARKER, isStaleVerification, parseWikiMarkers, supersededTarget } from './wiki-markers'
+
+const NO_DEPRECATION = { deprecated: false, supersededBy: null }
 
 describe('parseWikiMarkers', () => {
   it('falls back to unverified without any marker', () => {
-    expect(parseWikiMarkers('')).toEqual({ trust: 'unverified', verifiedAt: null })
-    expect(parseWikiMarkers(null)).toEqual({ trust: 'unverified', verifiedAt: null })
-    expect(parseWikiMarkers('# Just a note\n\nplain body')).toEqual({ trust: 'unverified', verifiedAt: null })
+    expect(parseWikiMarkers('')).toEqual({ trust: 'unverified', verifiedAt: null, ...NO_DEPRECATION })
+    expect(parseWikiMarkers(null)).toEqual({ trust: 'unverified', verifiedAt: null, ...NO_DEPRECATION })
+    expect(parseWikiMarkers('# Just a note\n\nplain body')).toEqual({ trust: 'unverified', verifiedAt: null, ...NO_DEPRECATION })
   })
 
   it('recognises every trust grade in the Wiki marker block', () => {
@@ -34,7 +36,7 @@ describe('parseWikiMarkers', () => {
       '',
       '> trust: machine-confirmed',
     ].join('\n')
-    expect(parseWikiMarkers(content)).toEqual({ trust: 'machine-confirmed', verifiedAt: null })
+    expect(parseWikiMarkers(content)).toEqual({ trust: 'machine-confirmed', verifiedAt: null, ...NO_DEPRECATION })
   })
 
   it('ignores marker-shaped lines that are not top-level blockquotes', () => {
@@ -59,6 +61,86 @@ describe('parseWikiMarkers', () => {
 
   it('exposes the default marker exactly as distill writes it', () => {
     expect(DEFAULT_TRUST_MARKER).toBe('> trust: unverified')
+  })
+})
+
+describe('parseWikiMarkers deprecation (issue #31)', () => {
+  it('flags a note carrying the deprecated status marker', () => {
+    const content = '## Wiki\n\n> status: distilled\n> status: deprecated\n> superseded_by: [[New note]]\n\n> TL;DR: 옛 요약'
+    expect(parseWikiMarkers(content)).toEqual({
+      trust: 'unverified',
+      verifiedAt: null,
+      deprecated: true,
+      supersededBy: 'New note',
+    })
+  })
+
+  it('stays non-deprecated for other status values and unmarked notes', () => {
+    expect(parseWikiMarkers('> status: distilled').deprecated).toBe(false)
+    expect(parseWikiMarkers('> status: lint').deprecated).toBe(false)
+    expect(parseWikiMarkers('> status: answer').deprecated).toBe(false)
+    expect(parseWikiMarkers('# plain body').deprecated).toBe(false)
+  })
+
+  it('ignores deprecated markers inside fences, tables and nested quotes', () => {
+    const content = [
+      '# 마커 규율',
+      '',
+      '```markdown',
+      '> status: deprecated',
+      '> superseded_by: [[A]]',
+      '```',
+      '',
+      '| `> status: deprecated` | 설명 |',
+      '> > status: deprecated',
+      '- > status: deprecated',
+      '',
+      '> status: answer',
+    ].join('\n')
+    expect(parseWikiMarkers(content)).toEqual({ trust: 'unverified', verifiedAt: null, deprecated: false, supersededBy: null })
+  })
+
+  it('resolves the target before the pipe alias and strips section anchors', () => {
+    expect(parseWikiMarkers('> superseded_by: [[New note|새 노트]]').supersededBy).toBe('New note')
+    expect(parseWikiMarkers('> superseded_by: [[New note#개요]]').supersededBy).toBe('New note')
+    expect(parseWikiMarkers('> superseded_by:  [[  spaced  note  ]]  ').supersededBy).toBe('spaced  note')
+  })
+
+  it('takes the first wikilink when the value mentions several', () => {
+    expect(parseWikiMarkers('> superseded_by: [[A]] 이후 [[B]]로 통합').supersededBy).toBe('A')
+  })
+
+  it('leaves superseded_by null for prose, pure anchors and empty brackets', () => {
+    expect(parseWikiMarkers('> superseded_by: 대체 노트 아직 없음').supersededBy).toBeNull()
+    expect(parseWikiMarkers('> superseded_by: #개요').supersededBy).toBeNull()
+    expect(parseWikiMarkers('> superseded_by: [[ ]]').supersededBy).toBeNull()
+    expect(parseWikiMarkers('> superseded_by: [[#개요]]').supersededBy).toBeNull()
+  })
+
+  it('does not let superseded_by or deprecation markers leak past the head window', () => {
+    const deepMarker = ['## Wiki', ...Array.from({ length: 20 }, () => '본문 줄'), '> status: deprecated', '> superseded_by: [[A]]'].join('\n')
+    expect(parseWikiMarkers(deepMarker)).toEqual({ trust: 'unverified', verifiedAt: null, deprecated: false, supersededBy: null })
+  })
+
+  it('keeps the first parseable superseded_by when several appear', () => {
+    expect(parseWikiMarkers('> superseded_by: [[A]]\n> superseded_by: [[B]]').supersededBy).toBe('A')
+  })
+})
+
+describe('supersededTarget (issue #31)', () => {
+  it('returns null for values without a wikilink', () => {
+    expect(supersededTarget('')).toBeNull()
+    expect(supersededTarget('폐기됨')).toBeNull()
+    expect(supersededTarget('[not a wiki link]')).toBeNull()
+  })
+
+  it('rejects anchor-only targets', () => {
+    expect(supersededTarget('[[#개요]]')).toBeNull()
+    expect(supersededTarget('[[^block-id]]')).toBeNull()
+  })
+
+  it('returns the target part before the alias separator', () => {
+    expect(supersededTarget('[[대상|별명]]')).toBe('대상')
   })
 })
 
