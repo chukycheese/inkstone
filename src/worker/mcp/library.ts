@@ -1,5 +1,5 @@
 import { LIMITS } from '@shared/constants'
-import { parseFrontMatter } from '@shared/markdown-utils'
+import { normalizeLinkKey, parseFrontMatter } from '@shared/markdown-utils'
 import { organizerColorOrNull } from '@shared/organizer-colors'
 import type { BackupRun } from '@shared/types'
 import { stringify as stringifyYaml } from 'yaml'
@@ -16,6 +16,7 @@ import { broadcastUserCursor } from '../lib/notify'
 import { hashPassword } from '../lib/password'
 import { consumeAttemptBudget, ThrottleError } from '../lib/throttle'
 import { tryConsumeSearchBudgetCall } from '../lib/search-budget'
+import { parseWikiMarkers, type EpistemicEdgeType } from '../lib/wiki-markers'
 import { noteAccessSql } from '../db/shared'
 import { runIdempotent } from './operations'
 import { folderPromotionOrder } from '../routes/folders'
@@ -28,6 +29,11 @@ interface LibraryContext extends McpWriteContext {
 
 
 export const MCP_PROPERTY_SCAN_LIMIT = 200
+
+// Head slice scanned for graph relations (issue #32): markers live in the
+// note head, so 700 chars covers the marker window without dragging full
+// note bodies through the traversal.
+const GRAPH_HEAD_CHARS = 700
 
 interface FolderRow {
   id: string
@@ -691,28 +697,40 @@ export async function exploreMcpGraph(
   const cappedDepth = Math.max(1, Math.min(3, depth))
   const cappedNodes = Math.max(2, Math.min(100, maxNodes))
   const nodes = new Map<string, { id: string; title: string; excerpt: string }>()
-  const edges = new Map<string, { source: string; target: string }>()
+  // target_title rides along only to match relations (issue #32) and is
+  // stripped from the response below.
+  const edges = new Map<string, { source: string; target: string; target_title: string }>()
+  // Normalized target title → edge type, per visited source note, first-wins.
+  const relations = new Map<string, Map<string, EpistemicEdgeType>>()
   let frontier = [rootId]
   for (let level = 0; level <= cappedDepth && frontier.length && nodes.size < cappedNodes; level++) {
     const next = new Set<string>()
     for (const id of frontier) {
       const note = await db.prepare(
-        `SELECT id, title, excerpt FROM notes n WHERE n.id = ?1 AND ${noteAccessSql('n', '?2')} AND n.deleted_at IS NULL`,
-      ).bind(id, userId).first<{ id: string; title: string; excerpt: string }>()
+        `SELECT id, title, excerpt, substr(n.content, 1, ${GRAPH_HEAD_CHARS}) AS head
+           FROM notes n WHERE n.id = ?1 AND ${noteAccessSql('n', '?2')} AND n.deleted_at IS NULL`,
+      ).bind(id, userId).first<{ id: string; title: string; excerpt: string; head: string | null }>()
       if (!note) continue
-      nodes.set(id, note)
+      nodes.set(id, { id: note.id, title: note.title, excerpt: note.excerpt })
+      const noteRelations = new Map<string, EpistemicEdgeType>()
+      for (const edge of parseWikiMarkers(note.head).edges) {
+        const key = normalizeLinkKey(edge.target)
+        if (!noteRelations.has(key)) noteRelations.set(key, edge.type)
+      }
+      relations.set(id, noteRelations)
       if (level === cappedDepth) continue
       const { results } = await db.prepare(
-        `SELECT source_note_id, target_note_id FROM links
+        `SELECT source_note_id, target_note_id, target_title FROM links
           WHERE user_id = ?1 AND target_note_id IS NOT NULL
             AND (source_note_id = ?2 OR target_note_id = ?2) LIMIT 100`,
-      ).bind(userId, id).all<{ source_note_id: string; target_note_id: string }>()
-      for (const edge of results) {
-        edges.set(`${edge.source_note_id}:${edge.target_note_id}`, {
-          source: edge.source_note_id,
-          target: edge.target_note_id,
+      ).bind(userId, id).all<{ source_note_id: string; target_note_id: string; target_title: string | null }>()
+      for (const link of results) {
+        edges.set(`${link.source_note_id}:${link.target_note_id}`, {
+          source: link.source_note_id,
+          target: link.target_note_id,
+          target_title: link.target_title ?? '',
         })
-        const adjacent = edge.source_note_id === id ? edge.target_note_id : edge.source_note_id
+        const adjacent = link.source_note_id === id ? link.target_note_id : link.source_note_id
         if (!nodes.has(adjacent) && nodes.size + next.size < cappedNodes) next.add(adjacent)
       }
     }
@@ -724,7 +742,16 @@ export async function exploreMcpGraph(
       ...node,
       url: `${origin.replace(/\/$/, '')}/n/${encodeURIComponent(node.id)}`,
     })),
-    edges: [...edges.values()].filter((edge) => nodes.has(edge.source) && nodes.has(edge.target)),
+    edges: [...edges.values()]
+      .filter((edge) => nodes.has(edge.source) && nodes.has(edge.target))
+      .map((edge) => {
+        // Relation (issue #32) when the source note declared an edge toward
+        // the linked target; links without a matching declaration stay
+        // unchanged, and each entry is annotated at most once.
+        const relation = relations.get(edge.source)?.get(normalizeLinkKey(edge.target_title))
+        const base = { source: edge.source, target: edge.target }
+        return relation ? { ...base, relation } : base
+      }),
     truncated: frontier.length > 0 || nodes.size >= cappedNodes,
   }
 }

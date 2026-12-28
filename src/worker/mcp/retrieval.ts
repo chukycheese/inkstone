@@ -1,11 +1,11 @@
-import { slugifyHeading } from '@shared/markdown-utils'
+import { normalizeLinkKey, slugifyHeading } from '@shared/markdown-utils'
 import { sliceText, truncateText } from '@shared/text-utils'
 import type { Note } from '@shared/types'
 import { NOTE_COLUMNS, NOTE_COLUMNS_FULL, toNote, toNoteSummary, type NoteRow } from '../db/rows'
 import type { Env } from '../env'
 import { ApiError } from '../lib/errors'
 import { isValidId } from '../lib/id'
-import { parseWikiMarkers } from '../lib/wiki-markers'
+import { parseWikiMarkers, type EpistemicEdge, type EpistemicEdgeType, type WikiMarkers } from '../lib/wiki-markers'
 import { tryConsumeSearchBudgetCall } from '../lib/search-budget'
 import { noteAccessSql } from '../db/shared'
 import { searchUserNotes } from '../routes/search'
@@ -292,7 +292,7 @@ export async function readMcpNote(
     // Deprecated notes (issue #31): surface the replacement so agents do not
     // cite superseded knowledge as current. Absent entirely for live notes,
     // so existing consumers see no shape change.
-    ...deprecationHint(note.content),
+    ...deprecationHint(parseWikiMarkers(note.content)),
     rev: note.rev,
     content: sliceText(note.content, start, pageEnd),
     start_offset: start,
@@ -313,6 +313,8 @@ export async function getMcpNoteContext(
   limit = 20,
 ): Promise<Record<string, unknown>> {
   const note = await loadMcpNote(db, userId, noteId)
+  const markers = parseWikiMarkers(note.content)
+  const relations = edgeRelationMap(markers.edges)
   const capped = Math.max(1, Math.min(30, limit))
   const { results: outgoing } = await db.prepare(
     `SELECT l.target_title AS referenced_title, n.id, n.title, n.excerpt, n.updated_at
@@ -351,16 +353,23 @@ export async function getMcpNoteContext(
       updated_at: new Date(note.updatedAt).toISOString(),
       // Deprecated notes (issue #31): point at the replacement so agents do
       // not treat superseded knowledge as current. Absent for live notes.
-      ...deprecationHint(note.content),
+      ...deprecationHint(markers),
+      ...epistemicEdgesHint(markers),
     },
     outline: buildOutline(note.content),
-    outgoing: outgoing.map((row) => ({
-      id: row.id,
-      title: row.title ?? row.referenced_title,
-      unresolved: !row.id,
-      url: row.id ? noteUrl(origin, row.id) : null,
-      excerpt: row.excerpt ?? '',
-    })),
+    outgoing: outgoing.map((row) => {
+      // Issue #32: an outgoing link whose target matches a declared edge
+      // target carries that relation; unmatched links stay unchanged.
+      const relation = relations.get(normalizeLinkKey(row.referenced_title))
+      return {
+        id: row.id,
+        title: row.title ?? row.referenced_title,
+        unresolved: !row.id,
+        url: row.id ? noteUrl(origin, row.id) : null,
+        excerpt: row.excerpt ?? '',
+        ...(relation ? { relation } : {}),
+      }
+    }),
     backlinks: backlinks.map((row) => ({
       id: row.id,
       title: row.title,
@@ -494,16 +503,36 @@ export async function listMcpTags(db: D1Database, userId: string, limit = 100): 
 }
 
 /**
- * Deprecated-note hint fields for MCP read responses (issue #31): empty for
- * live notes (the keys are absent, not false/null) and `{ deprecated: true,
- * superseded_by: <title | null> }` once the note head carries
- * `> status: deprecated`. Parsing is the shared head-window parser, so fenced
- * marker examples in prose never trigger the hint.
+ * Deprecated-note hint fields for MCP responses (issue #31): empty for live
+ * notes (the keys are absent, not false/null) and `{ deprecated: true,
+ * superseded_by: <title | null> }` once the head carries
+ * `> status: deprecated`. Takes the shared head-window parser output, so
+ * fenced marker examples in prose never trigger the hint.
  */
-function deprecationHint(content: string): { deprecated?: true; superseded_by?: string | null } {
-  const markers = parseWikiMarkers(content)
+function deprecationHint(markers: WikiMarkers): { deprecated?: true; superseded_by?: string | null } {
   if (!markers.deprecated) return {}
   return { deprecated: true, superseded_by: markers.supersededBy }
+}
+
+/**
+ * Epistemic-edge field for MCP context responses (issue #32): the declared
+ * `> edge:` relations, present only when the head declares at least one so
+ * consumers that never saw the field are unaffected by live notes without
+ * edges.
+ */
+function epistemicEdgesHint(markers: WikiMarkers): { epistemic_edges?: EpistemicEdge[] } {
+  return markers.edges.length ? { epistemic_edges: markers.edges } : {}
+}
+
+// First-wins relation per normalized target: when several edges point at the
+// same note, the first declared one is the primary relation a link carries.
+function edgeRelationMap(edges: EpistemicEdge[]): Map<string, EpistemicEdgeType> {
+  const relations = new Map<string, EpistemicEdgeType>()
+  for (const edge of edges) {
+    const key = normalizeLinkKey(edge.target)
+    if (!relations.has(key)) relations.set(key, edge.type)
+  }
+  return relations
 }
 
 export function buildOutline(content: string): NoteOutlineItem[] {

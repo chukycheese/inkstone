@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_TRUST_MARKER, isStaleVerification, parseWikiMarkers, supersededTarget } from './wiki-markers'
 
-const NO_DEPRECATION = { deprecated: false, supersededBy: null }
+const NO_DEPRECATION = { deprecated: false, supersededBy: null, edges: [] }
 
 describe('parseWikiMarkers', () => {
   it('falls back to unverified without any marker', () => {
@@ -72,6 +72,7 @@ describe('parseWikiMarkers deprecation (issue #31)', () => {
       verifiedAt: null,
       deprecated: true,
       supersededBy: 'New note',
+      edges: [{ type: 'SUPERSEDES', target: 'New note' }],
     })
   })
 
@@ -97,7 +98,7 @@ describe('parseWikiMarkers deprecation (issue #31)', () => {
       '',
       '> status: answer',
     ].join('\n')
-    expect(parseWikiMarkers(content)).toEqual({ trust: 'unverified', verifiedAt: null, deprecated: false, supersededBy: null })
+    expect(parseWikiMarkers(content)).toEqual({ trust: 'unverified', verifiedAt: null, deprecated: false, supersededBy: null, edges: [] })
   })
 
   it('resolves the target before the pipe alias and strips section anchors', () => {
@@ -119,11 +120,75 @@ describe('parseWikiMarkers deprecation (issue #31)', () => {
 
   it('does not let superseded_by or deprecation markers leak past the head window', () => {
     const deepMarker = ['## Wiki', ...Array.from({ length: 20 }, () => '본문 줄'), '> status: deprecated', '> superseded_by: [[A]]'].join('\n')
-    expect(parseWikiMarkers(deepMarker)).toEqual({ trust: 'unverified', verifiedAt: null, deprecated: false, supersededBy: null })
+    expect(parseWikiMarkers(deepMarker)).toEqual({ trust: 'unverified', verifiedAt: null, deprecated: false, supersededBy: null, edges: [] })
   })
 
   it('keeps the first parseable superseded_by when several appear', () => {
     expect(parseWikiMarkers('> superseded_by: [[A]]\n> superseded_by: [[B]]').supersededBy).toBe('A')
+  })
+})
+
+describe('parseWikiMarkers edges (issue #32)', () => {
+  it('parses one edge per line in document order', () => {
+    const content = '## Wiki\n\n> edge: CORROBORATES [[A]]\n> edge: EXTENDS [[B 노트]]\n\n본문'
+    expect(parseWikiMarkers(content).edges).toEqual([
+      { type: 'CORROBORATES', target: 'A' },
+      { type: 'EXTENDS', target: 'B 노트' },
+    ])
+  })
+
+  it('normalises the type case-insensitively and drops unknown types', () => {
+    expect(parseWikiMarkers('> edge: extends [[A]]').edges).toEqual([{ type: 'EXTENDS', target: 'A' }])
+    expect(parseWikiMarkers('> edge: contradicts [[A]]').edges).toEqual([{ type: 'CONTRADICTS', target: 'A' }])
+    expect(parseWikiMarkers('> edge: LOVES [[A]]').edges).toEqual([])
+    expect(parseWikiMarkers('> edge: [[A]]').edges).toEqual([])
+  })
+
+  it('resolves the target before the pipe alias and strips anchors', () => {
+    expect(parseWikiMarkers('> edge: COMPLEMENTS [[대상|별명]]').edges).toEqual([{ type: 'COMPLEMENTS', target: '대상' }])
+    expect(parseWikiMarkers('> edge: EXTENDS [[대상#개요]]').edges).toEqual([{ type: 'EXTENDS', target: '대상' }])
+  })
+
+  it('ignores edges inside fences, tables and nested quotes', () => {
+    const content = [
+      '# 엣지 규율',
+      '',
+      '```markdown',
+      '> edge: EXTENDS [[A]]',
+      '```',
+      '',
+      '| `> edge: EXTENDS [[B]]` | 설명 |',
+      '> > edge: EXTENDS [[C]]',
+      '',
+      '> edge: CORROBORATES [[실제 대상]]',
+    ].join('\n')
+    expect(parseWikiMarkers(content).edges).toEqual([{ type: 'CORROBORATES', target: '실제 대상' }])
+  })
+
+  it('ignores edges past the head window', () => {
+    const deepMarker = ['## Wiki', ...Array.from({ length: 20 }, () => '본문 줄'), '> edge: EXTENDS [[A]]'].join('\n')
+    expect(parseWikiMarkers(deepMarker).edges).toEqual([])
+  })
+
+  it('dedupes repeated edges by type and normalised target', () => {
+    const content = '> edge: EXTENDS [[A]]\n> edge: extends [[ a ]]\n> edge: EXTENDS [[B]]'
+    expect(parseWikiMarkers(content).edges).toEqual([
+      { type: 'EXTENDS', target: 'A' },
+      { type: 'EXTENDS', target: 'B' },
+    ])
+  })
+
+  it('maps superseded_by to a SUPERSEDES edge unless one already covers the target', () => {
+    expect(parseWikiMarkers('> superseded_by: [[New note]]').edges).toEqual([{ type: 'SUPERSEDES', target: 'New note' }])
+    expect(parseWikiMarkers('> superseded_by: [[new NOTE]]\n> edge: SUPERSEDES [[New note]]').edges).toEqual([
+      { type: 'SUPERSEDES', target: 'new NOTE' },
+    ])
+  })
+
+  it('never derives an edge field back onto superseded_by', () => {
+    const markers = parseWikiMarkers('> edge: SUPERSEDES [[Newer]]')
+    expect(markers.supersededBy).toBeNull()
+    expect(markers.edges).toEqual([{ type: 'SUPERSEDES', target: 'Newer' }])
   })
 })
 
