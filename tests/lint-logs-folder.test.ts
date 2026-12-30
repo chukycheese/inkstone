@@ -140,7 +140,7 @@ describe('runWikiLint cron folder', () => {
   it('saves the daily report into an auto-created 98 Logs folder', async () => {
     const result = await runWikiLint(makeEnv(), executionCtx())
 
-    expect(result).toEqual({ reports: 1, limited: false })
+    expect(result).toEqual({ reports: 1, limited: false, pruned: 0 })
     const folders = logsFolders()
     expect(folders).toHaveLength(1)
     const reports = reportNotes()
@@ -155,7 +155,7 @@ describe('runWikiLint cron folder', () => {
 
     // Second run on the same UTC day is capped and creates no duplicate.
     const second = await runWikiLint(makeEnv(), executionCtx())
-    expect(second).toEqual({ reports: 0, limited: true })
+    expect(second).toEqual({ reports: 0, limited: true, pruned: 0 })
     expect(reportNotes()).toHaveLength(1)
   })
 
@@ -164,7 +164,7 @@ describe('runWikiLint cron folder', () => {
 
     const result = await runWikiLint(makeEnv(), executionCtx())
 
-    expect(result).toEqual({ reports: 1, limited: false })
+    expect(result).toEqual({ reports: 1, limited: false, pruned: 0 })
     expect(logsFolders()).toHaveLength(1)
     const reports = reportNotes()
     expect(reports).toHaveLength(1)

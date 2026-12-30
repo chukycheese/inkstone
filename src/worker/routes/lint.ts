@@ -4,7 +4,9 @@ import { ApiError } from '../lib/errors'
 import { JSON_BODY_LIMITS, readJson } from '../lib/request'
 import { getMcpPreferences } from '../mcp/settings'
 import { createMcpNote, ensureFolderPath, type McpWriteContext } from '../mcp/writes'
+import { FTS_NOTE_MATCH_SQL } from '../db/fts'
 import { getMeta, setMeta } from '../db/metadata'
+import { LINK_TARGET_SUBQUERY } from '../db/writes'
 import { aiBudgetDayUTC, getAiBudgetCap, getAiBudgetUsage } from '../lib/ai-budget'
 import { getSearchBudgetCap, getSearchBudgetUsage, getSyncPollUsage } from '../lib/search-budget'
 import { DATABASE_STATE_KEY } from '../db/schema'
@@ -13,6 +15,7 @@ import { isStaleVerification, parseWikiMarkers, type WikiTrust } from '../lib/wi
 import { resolveCaptureUserId } from './capture'
 import { notifyLintComplete } from './push'
 import { getPushTriggers } from '../lib/push-trigger-settings'
+import { toKstDayAndMinutes } from '../lib/kst-time'
 
 export const lintRoutes = new Hono<AppBindings>()
 
@@ -28,6 +31,21 @@ const LINT_LOGS_FOLDER_NAME = '98 Logs'
 // all the trust scan ever reads — giant notes are never pulled in full.
 const TRUST_HEAD_CHARS = 700
 const TRUST_STALE_SAMPLE = 15
+// Retention for daily lint reports (they are snapshots, not knowledge): only
+// the exact `LLM Wiki Lint Report — YYYY-MM-DD` titles inside the last 7 KST
+// calendar days (today included) stay. The title decides, never the folder —
+// a report moved out of 98 Logs is still a report, and a non-lint note inside
+// 98 Logs is never touched.
+const LINT_REPORT_RETENTION_DAYS = 7
+const LINT_REPORT_TITLE_PATTERN = /^LLM Wiki Lint Report — (\d{4}-\d{2}-\d{2})$/
+// LIKE prefilter for the prune scan; the `_` wildcards match any character,
+// so the regex above stays the authority on what actually gets pruned.
+const LINT_REPORT_PRUNE_TITLE_LIKE = 'LLM Wiki Lint Report — ____-__-__'
+// One small soft-delete batch per cron run keeps the maintenance tick far
+// below the D1 write/subrequest limits; steady state only prunes the 1-2
+// reports a day that fall out of the window.
+const LINT_REPORT_PRUNE_BATCH = 20
+const LINT_REPORT_PRUNE_SCAN_LIMIT = 200
 
 export interface TrustSummary {
   human_reviewed: number
@@ -511,9 +529,9 @@ lintRoutes.post('/', async (c) => {
 export async function runWikiLint(
   env: Env,
   executionCtx: ExecutionContext,
-): Promise<{ reports: number; limited: boolean }> {
+): Promise<{ reports: number; limited: boolean; pruned: number }> {
   const today = new Date().toISOString().slice(0, 10)
-  if ((await getMeta(env.DB, LINT_DAILY_META_KEY)) === today) return { reports: 0, limited: true }
+  if ((await getMeta(env.DB, LINT_DAILY_META_KEY)) === today) return { reports: 0, limited: true, pruned: 0 }
 
   let ftsEnabled = false
   try {
@@ -528,6 +546,7 @@ export async function runWikiLint(
   ).all<{ user_id: string }>()
 
   let reports = 0
+  let pruned = 0
   for (const { user_id } of users) {
     const report = await lintWiki(env.DB, user_id)
     if (!report.total_notes) continue
@@ -551,8 +570,127 @@ export async function runWikiLint(
       console.warn(`[lint] cron report failed for ${user_id}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
+  // Same daily pass drops reports that fell out of the 7-day window. A prune
+  // failure must not fail (or un-mark) the report run, so it is warn-only.
+  try {
+    pruned = (await pruneExpiredLintReports(env.DB, { ftsEnabled })).pruned
+  } catch (error) {
+    console.warn(`[lint] report prune failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
   await setMeta(env.DB, LINT_DAILY_META_KEY, today)
-  return { reports, limited: false }
+  return { reports, limited: false, pruned }
+}
+
+/** Oldest KST calendar day retention keeps: `today_KST - 6 days`. */
+export function lintReportCutoffDate(now: number): string {
+  return toKstDayAndMinutes(new Date(now - (LINT_REPORT_RETENTION_DAYS - 1) * 86_400_000)).day
+}
+
+/**
+ * Retention test for one note title: only exact `LLM Wiki Lint Report —
+ * YYYY-MM-DD` titles older than `cutoffDate` qualify. ISO dates sort
+ * lexicographically, so a plain string compare covers both ends — reports on
+ * the cutoff day and future-dated titles (malformed or not) are never pruned.
+ */
+export function isExpiredLintReportTitle(title: string, cutoffDate: string): boolean {
+  const match = LINT_REPORT_TITLE_PATTERN.exec(title)
+  return match !== null && match[1]! < cutoffDate
+}
+
+/** Reports soft-deleted by one prune pass. */
+export interface LintReportPruneResult {
+  pruned: number
+}
+
+interface LintReportPruneCandidate {
+  id: string
+  user_id: string
+  title: string
+  rev: number
+  updated_at: number
+}
+
+/**
+ * 7-day retention for lint reports, run from the daily cron. One bounded
+ * batch per call soft-deletes the expired titles with the exact MCP
+ * trash-note write path (`trashMcpNote`): deleted_at/updated_at/rev+1 under a
+ * rev guard, source links removed, inbound links re-resolved (nulling
+ * target_note_id for the dead report), `notes_fts` freed when FTS is on, the
+ * AI search rows (`ai_note_embeddings`, `ai_index_queue`) dropped, and a
+ * `changes` row for sync. Nothing matches → one read, zero writes.
+ */
+export async function pruneExpiredLintReports(
+  db: D1Database,
+  options: { ftsEnabled?: boolean; now?: number; batch?: number } = {},
+): Promise<LintReportPruneResult> {
+  const now = options.now ?? Date.now()
+  const cutoffDate = lintReportCutoffDate(now)
+  const batch = Math.max(1, Math.min(LINT_REPORT_PRUNE_SCAN_LIMIT, Math.trunc(options.batch ?? LINT_REPORT_PRUNE_BATCH)))
+  const { results } = await db.prepare(
+    `SELECT id, user_id, title, rev, updated_at FROM notes
+      WHERE deleted_at IS NULL AND title LIKE ?1
+      ORDER BY title ASC LIMIT ?2`,
+  ).bind(LINT_REPORT_PRUNE_TITLE_LIKE, LINT_REPORT_PRUNE_SCAN_LIMIT)
+    .all<LintReportPruneCandidate>()
+
+  const targets = results
+    .filter((row) => isExpiredLintReportTitle(row.title, cutoffDate))
+    .slice(0, batch)
+  if (!targets.length) return { pruned: 0 }
+
+  let pruned = 0
+  for (const row of targets) {
+    const deleted = await softDeleteLintReport(db, row, options.ftsEnabled === true, now)
+    if (deleted) pruned++
+  }
+  return { pruned }
+}
+
+/** One soft-delete batch in the `trashMcpNote` shape; true when the note row moved to the trash. */
+async function softDeleteLintReport(
+  db: D1Database,
+  row: LintReportPruneCandidate,
+  ftsEnabled: boolean,
+  now: number,
+): Promise<boolean> {
+  const at = Math.max(now, row.updated_at + 1)
+  const nextRev = row.rev + 1
+  const guard = `EXISTS (SELECT 1 FROM notes
+    WHERE id = ?1 AND user_id = ?2 AND rev = ?3 AND deleted_at IS NOT NULL)`
+  const statements: D1PreparedStatement[] = [
+    db.prepare(
+      `UPDATE notes SET deleted_at = ?1, updated_at = ?1, rev = ?2
+        WHERE id = ?3 AND user_id = ?4 AND rev = ?5 AND deleted_at IS NULL`,
+    ).bind(at, nextRev, row.id, row.user_id, row.rev),
+    db.prepare(
+      `DELETE FROM links WHERE source_note_id = ?1 AND ${shiftSqlPlaceholders(guard, 1)}`,
+    ).bind(row.id, row.id, row.user_id, nextRev),
+    db.prepare(
+      `UPDATE links SET target_note_id = ${LINK_TARGET_SUBQUERY}
+        WHERE target_note_id = ?1 AND user_id = ?2 AND ${shiftSqlPlaceholders(guard, 2)}`,
+    ).bind(row.id, row.user_id, row.id, row.user_id, nextRev),
+  ]
+  if (ftsEnabled) {
+    statements.push(
+      db.prepare(
+        `DELETE FROM notes_fts WHERE ${FTS_NOTE_MATCH_SQL} AND note_id = ?1 AND ${shiftSqlPlaceholders(guard, 1)}`,
+      ).bind(row.id, row.id, row.user_id, nextRev),
+    )
+  }
+  statements.push(
+    db.prepare(
+      `DELETE FROM ai_note_embeddings WHERE user_id = ?1 AND note_id = ?2 AND ${shiftSqlPlaceholders(guard, 2)}`,
+    ).bind(row.user_id, row.id, row.id, row.user_id, nextRev),
+    db.prepare(
+      `DELETE FROM ai_index_queue WHERE user_id = ?1 AND note_id = ?2 AND ${shiftSqlPlaceholders(guard, 2)}`,
+    ).bind(row.user_id, row.id, row.id, row.user_id, nextRev),
+    db.prepare(
+      `INSERT INTO changes (user_id, entity, entity_id, op, at)
+       SELECT ?1, 'note', ?2, 'upsert', ?3 WHERE ${shiftSqlPlaceholders(guard, 3)}`,
+    ).bind(row.user_id, row.id, at, row.id, row.user_id, nextRev),
+  )
+  const [updated] = await db.batch(statements)
+  return Boolean(updated?.meta.changes)
 }
 
 // CKCZ-49: a title containing `|` or a newline cannot survive the wikilink
@@ -676,4 +814,9 @@ export function pendingDistillLength(totalLen: number, markerPos: number): numbe
   if (!Number.isFinite(totalLen) || totalLen <= 0) return 0
   const start = markerPos > 0 ? markerPos - 1 + DISTILL_SOURCE_MARKER.length : 0
   return Math.max(0, Math.trunc(totalLen) - start)
+}
+
+/** Re-numbers a statement's `?N` placeholders, same convention as trash writes. */
+function shiftSqlPlaceholders(sql: string, offset: number): string {
+  return sql.replace(/\?(\d+)/g, (_match, value: string) => `?${Number(value) + offset}`)
 }
