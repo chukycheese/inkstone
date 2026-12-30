@@ -28,6 +28,15 @@ export interface Env {
     run: <T = unknown>(model: string, inputs: unknown) => Promise<T>
   }
 
+  /**
+   * Optional folder-classifier engine switch: "clef-2" or "clef-flash" routes
+   * shadow folder suggestions through Workers AI's Clef decision model, and any
+   * Clef failure or quota error falls back to the TF-IDF classifier. Unset or
+   * empty keeps the TF-IDF classifier only. Plain Worker var, e.g.
+   * `CLEF_MODEL = "clef-2"` under [vars] in wrangler.toml.
+   */
+  CLEF_MODEL?: string
+
   /** Optional jina Reader API key to avoid 429 rate limits on Worker egress IPs. */
   JINA_API_KEY?: string
 

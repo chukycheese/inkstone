@@ -1,12 +1,25 @@
 import { getMeta, setMeta } from '../db/metadata'
 import type { Env } from '../env'
+import {
+  CLEF_BODY_INSTRUCTIONS,
+  CLEF_ROUTER_INSTRUCTIONS,
+  DEFAULT_CLEF_L1_LABELS,
+  DEFAULT_CLEF_L2_LABELS,
+  buildClefFolderMapping,
+  classifyWithClef,
+  resolveClefModel,
+  type ClefModelName,
+} from './clef-folder-classifier'
 
 /**
  * Decision model Phase 1: TF-IDF + softmax logistic-regression folder routing,
  * shadow only. A suggestion is recorded per note in `app_meta`; nothing is ever
- * moved, no LLM is called, and the AI budget is untouched. Without a trained
- * model artifact the whole module is a no-op, so a deployment opts in by
- * uploading an artifact produced by `scripts/decision-model-train.mjs`.
+ * moved. Without a trained model artifact the module is a no-op and the AI
+ * budget is untouched, unless `CLEF_MODEL` opts into the Workers AI Clef
+ * decision model (`@cf/cloudflare/clef-2` or `@cf/cloudflare/clef-flash`),
+ * which falls back to the TF-IDF classifier when a call fails or the quota is
+ * exhausted. A deployment opts in to TF-IDF by uploading an artifact produced
+ * by `scripts/decision-model-train.mjs`.
  */
 
 export const FOLDER_CLASSIFIER_MODEL_VERSION = 1
@@ -39,6 +52,8 @@ export interface FolderClassifierModel {
   metrics: Record<string, number | string>
 }
 
+export type FolderClassifierEngine = 'tfidf' | ClefModelName
+
 export interface FolderShadowSuggestion {
   suggested_folder: string
   confidence: number
@@ -48,6 +63,11 @@ export interface FolderShadowSuggestion {
   body_subfolder?: string
   model_version: number
   predicted_at: string
+  engine?: FolderClassifierEngine
+  fallback_from?: ClefModelName
+  clef_confidence?: number
+  clef_input_tokens?: number
+  tfidf_baseline?: { suggested_folder: string; confidence: number }
 }
 
 export interface FolderShadowInput {
@@ -242,12 +262,56 @@ export async function loadClassifierModel(
   }
 }
 
+async function predictWithClef(
+  env: Env,
+  userId: string,
+  model: ClefModelName,
+  state: string,
+  routerModel: FolderClassifierModel | null,
+): Promise<FolderShadowSuggestion | null> {
+  const l1Mapping = buildClefFolderMapping(routerModel?.labels?.length ? routerModel.labels : DEFAULT_CLEF_L1_LABELS)
+  if (!l1Mapping) return null
+  const l1 = await classifyWithClef(env, model, state, CLEF_ROUTER_INSTRUCTIONS, l1Mapping)
+  if (!l1) return null
+  const threshold = routerModel?.threshold ?? FOLDER_CLASSIFIER_DEFAULT_THRESHOLD
+  const suggestion: FolderShadowSuggestion = {
+    suggested_folder: l1.label,
+    confidence: l1.confidence,
+    top3: l1.top3,
+    threshold,
+    would_auto_move: l1.confidence >= threshold,
+    model_version: routerModel?.version ?? FOLDER_CLASSIFIER_MODEL_VERSION,
+    predicted_at: new Date().toISOString(),
+    engine: model,
+  }
+  if (l1.modelConfidence !== null) suggestion.clef_confidence = l1.modelConfidence
+  let inputTokens = l1.inputTokens ?? 0
+  if (l1.label === BODY_L1_LABEL) {
+    const bodyModel = await loadClassifierModel(env, userId, 'body-l2')
+    const l2Mapping = buildClefFolderMapping(bodyModel?.labels?.length ? bodyModel.labels : DEFAULT_CLEF_L2_LABELS)
+    if (l2Mapping) {
+      const l2 = await classifyWithClef(env, model, state, CLEF_BODY_INSTRUCTIONS, l2Mapping)
+      if (l2) {
+        suggestion.body_subfolder = l2.label
+        inputTokens += l2.inputTokens ?? 0
+      }
+    }
+  }
+  if (inputTokens > 0) suggestion.clef_input_tokens = inputTokens
+  if (routerModel) {
+    const baseline = predictWithModel(routerModel, state)
+    if (baseline.label) suggestion.tfidf_baseline = { suggested_folder: baseline.label, confidence: baseline.confidence }
+  }
+  return suggestion
+}
+
 /**
  * Shadow prediction for one note: router-l1 first, then body-l2 when the router
- * says 07 Body. The suggestion goes to `app_meta` as
- * `suggested-folder:<noteId>` and nothing else happens — no folder move, no
- * LLM call. Never throws: callers run this via `waitUntil` and a failure must
- * not fail the capture or distill that produced the note.
+ * says 07 Body. With `CLEF_MODEL` set the Clef decision model answers first and
+ * the TF-IDF artifact answers when Clef fails; otherwise only TF-IDF runs. The
+ * suggestion goes to `app_meta` as `suggested-folder:<noteId>` and nothing else
+ * happens — no folder move. Never throws: callers run this via `waitUntil` and a
+ * failure must not fail the capture or distill that produced the note.
  */
 export async function predictFolderShadow(
   env: Env,
@@ -255,24 +319,37 @@ export async function predictFolderShadow(
   input: FolderShadowInput,
 ): Promise<FolderShadowSuggestion | null> {
   try {
-    const model = await loadClassifierModel(env, userId, 'router-l1')
-    if (!model) return null
+    const clefModel = resolveClefModel(env.CLEF_MODEL)
+    if (!clefModel && typeof env.CLEF_MODEL === 'string' && env.CLEF_MODEL.trim()) {
+      console.warn(`[folder-classifier] ignoring unsupported CLEF_MODEL=${JSON.stringify(env.CLEF_MODEL)}`)
+    }
+    const routerModel = await loadClassifierModel(env, userId, 'router-l1')
     const state = buildState(input.title ?? '', input.content ?? '')
     if (!state.trim()) return null
-    const prediction = predictWithModel(model, state)
-    if (!prediction.label) return null
-    const suggestion: FolderShadowSuggestion = {
-      suggested_folder: prediction.label,
-      confidence: prediction.confidence,
-      top3: prediction.top3,
-      threshold: model.threshold,
-      would_auto_move: prediction.confidence >= model.threshold,
-      model_version: model.version,
-      predicted_at: new Date().toISOString(),
+
+    let suggestion: FolderShadowSuggestion | null = null
+    if (clefModel) {
+      suggestion = await predictWithClef(env, userId, clefModel, state, routerModel)
     }
-    if (prediction.label === BODY_L1_LABEL) {
-      const bodyModel = await loadClassifierModel(env, userId, 'body-l2')
-      if (bodyModel) suggestion.body_subfolder = predictWithModel(bodyModel, state).label
+    if (!suggestion) {
+      if (!routerModel) return null
+      const prediction = predictWithModel(routerModel, state)
+      if (!prediction.label) return null
+      suggestion = {
+        suggested_folder: prediction.label,
+        confidence: prediction.confidence,
+        top3: prediction.top3,
+        threshold: routerModel.threshold,
+        would_auto_move: prediction.confidence >= routerModel.threshold,
+        model_version: routerModel.version,
+        predicted_at: new Date().toISOString(),
+        engine: 'tfidf',
+      }
+      if (clefModel) suggestion.fallback_from = clefModel
+      if (prediction.label === BODY_L1_LABEL) {
+        const bodyModel = await loadClassifierModel(env, userId, 'body-l2')
+        if (bodyModel) suggestion.body_subfolder = predictWithModel(bodyModel, state).label
+      }
     }
     await setMeta(env.DB, SUGGESTION_META_PREFIX + input.noteId, JSON.stringify(suggestion))
     return suggestion

@@ -22,8 +22,13 @@
 //        --permutations 3 --few-shot 1 --calibrate --model nemotron-3.5-lightning-30b-a3b
 //   node scripts/decision-model-bench.mjs --input /path/to/file.jsonl ...
 //   node scripts/decision-model-bench.mjs --provider gradiated   # stub, needs GRADIATED_API_KEY
+//   node scripts/decision-model-bench.mjs --provider cloudflare-clef --clef-model clef-2 --task router-l1 --limit 40
+//   node scripts/decision-model-bench.mjs --provider cloudflare-clef --clef-model clef-flash --task body-l2
+//        cloudflare-clef builds the same choice question/criteria as
+//        src/worker/lib/clef-folder-classifier.ts (no permutations/few-shot/calibration).
 //
-// Token comes from NVIDIA_API_KEY or ~/.config/opencode/secrets/nvidia.token.
+// NVIDIA_API_KEY or ~/.config/opencode/secrets/nvidia.token feeds nvidia-logprobs;
+// cloudflare-clef reads CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID.
 // Never logs token values. Data/results stay under /tmp/decision-model-eval.
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -49,6 +54,7 @@ const minDelayMs = Math.max(0, Number(arg('min-delay-ms', 0)) || 0)
 const outArg = arg('out', '')
 const runLabel = String(arg('label', '') || '')
 const modelArg = arg('model', '')
+const clefModelArg = String(arg('clef-model', 'clef-2') || 'clef-2')
 const permutations = Math.max(1, Number(arg('permutations', 1)) || 1)
 const fewShotK = Math.max(0, Number(arg('few-shot', 0)) || 0)
 const fewShotChars = Math.max(80, Number(arg('few-shot-chars', 320)) || 320)
@@ -71,6 +77,12 @@ const CLASS_DESC = {
   '관절·말단': '손목·발목 등 관절·말단 부위',
   '혼합': '여러 부위를 다루는 혼합 운동',
 }
+
+const CLEF_MODELS = {
+  'clef-2': { id: '@cf/cloudflare/clef-2', selector: 'clef-2', neuronsPerMTokens: 21818, usdPerMTokens: 0.24, contextTokens: 65536 },
+  'clef-flash': { id: '@cf/cloudflare/clef-flash', selector: 'clef-flash', neuronsPerMTokens: 3455, usdPerMTokens: 0.038, contextTokens: 24576 },
+}
+const CLEF_FOLDER_INSTRUCTIONS = '이 노트가 개인 위키에서 어느 최상위 폴더에 속하는지 고르세요. 제목과 본문 내용을 근거로 가장 잘 맞는 폴더 하나를 선택하세요.'
 
 
 function resolveInput() {
@@ -330,7 +342,7 @@ function ece10(confidences, corrects) {
   return { ece, bins }
 }
 
-function computeMetrics(results, choices, confKey = 'confidence') {
+function computeMetrics(results, choices, confKey = 'confidence', pricing = null) {
   const valid = results.filter((r) => r.status === 'ok' && typeof r[confKey] === 'number')
   const failed = results.filter((r) => r.status === 'http_error')
   const parseFailed = results.filter((r) => r.status === 'parse_error')
@@ -381,6 +393,8 @@ function computeMetrics(results, choices, confKey = 'confidence') {
     prompt: acc.prompt + (r.usage?.prompt_tokens ?? 0),
     completion: acc.completion + (r.usage?.completion_tokens ?? 0),
   }), { prompt: 0, completion: 0 })
+  const inputPerM = pricing?.inputPerM ?? 0.02
+  const neuronPerM = pricing?.neuronsPerM ?? null
 
   return {
     samples: results.length,
@@ -403,8 +417,10 @@ function computeMetrics(results, choices, confKey = 'confidence') {
     perCallLatencyMs: { p50: percentile(callLat, 50), p95: percentile(callLat, 95) },
     usage,
     estCostUsd: {
-      inputAt002perM: (usage.prompt * 0.02) / 1e6,
-      note: 'linden-1 $0.02/1M input tokens 환산 (output tokens 별도)',
+      inputAt002perM: (usage.prompt * inputPerM) / 1e6,
+      inputPerM,
+      neurons: neuronPerM === null ? null : (usage.prompt * neuronPerM) / 1e6,
+      note: pricing?.note ?? 'linden-1 $0.02/1M input tokens 환산 (output tokens 별도)',
     },
   }
 }
@@ -598,6 +614,169 @@ async function runGradiated(_rows, _choices) {
   process.exit(1)
 }
 
+async function runCloudflareClef(rows, choices) {
+  const spec = CLEF_MODELS[clefModelArg]
+  if (!spec) {
+    console.error(`Unknown --clef-model: ${clefModelArg} (expected clef-2 or clef-flash)`)
+    process.exit(1)
+  }
+  const token = process.env.CLOUDFLARE_API_TOKEN?.trim()
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim()
+  if (!token || !accountId) {
+    console.error([
+      'CLOUDFLARE_API_TOKEN 과 CLOUDFLARE_ACCOUNT_ID 가 필요합니다.',
+      '사용 방법: export CLOUDFLARE_API_TOKEN=<token> CLOUDFLARE_ACCOUNT_ID=<account id> 후 동일 명령을 실행하세요.',
+      `동일 평가셋: ${TMP_DIR}/router-l1.jsonl, ${TMP_DIR}/body-l2.jsonl`,
+      `호출: POST https://api.cloudflare.com/client/v4/accounts/<id>/ai/run/${spec.id}`,
+    ].join('\n'))
+    process.exit(1)
+  }
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${spec.id}`
+  const optionId = (letter) => `opt_${letter}`
+  const letterByOption = new Map(choices.map(([letter]) => [optionId(letter), letter]))
+  const criteria = {}
+  for (const [letter, label] of choices) {
+    const desc = CLASS_DESC[label]
+    criteria[optionId(letter)] = desc && desc !== label ? `${label} — ${desc}` : label
+  }
+  const n = choices.length
+  console.log(`[bench] cloudflare-clef model=${spec.id} selector=${spec.selector} concurrency=${concurrency}`)
+
+  const queue = rows.map((row, i) => ({ row, i }))
+  const results = new Array(rows.length)
+  let done = 0
+
+  async function callOnce(row) {
+    const body = {
+      model: spec.selector,
+      state: row.state,
+      questions: { folder: { type: 'choice', instructions: CLEF_FOLDER_INSTRUCTIONS, criteria } },
+    }
+    let last = { ok: false, status: 0, json: null, ms: 0, error: 'request failed', retryAfter: null }
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs)
+      const started = Date.now()
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+        })
+        const text = await res.text()
+        let json = null
+        try { json = JSON.parse(text) } catch { json = null }
+        const errText = Array.isArray(json?.errors)
+          ? json.errors.map((e) => e?.message).filter(Boolean).join('; ')
+          : undefined
+        last = {
+          ok: res.ok && json?.success !== false,
+          status: res.status,
+          json,
+          ms: Date.now() - started,
+          retryAfter: res.headers.get('retry-after'),
+          error: errText || undefined,
+        }
+      } catch (e) {
+        last = { ok: false, status: 0, json: null, ms: Date.now() - started, error: e?.message ?? String(e), retryAfter: null }
+      } finally {
+        clearTimeout(timer)
+      }
+      if (last.ok) return last
+      if (last.status === 0 || last.status === 429 || last.status >= 500) {
+        if (attempt < maxRetries) {
+          const wait = last.retryAfter ? Number(last.retryAfter) * 1000 : Math.min(2000 * 2 ** attempt, 30000) + Math.random() * 1000
+          await sleep(wait)
+        }
+        continue
+      }
+      return last
+    }
+    return last
+  }
+
+  async function worker() {
+    while (queue.length) {
+      const { row, i } = queue.shift()
+      const res = await callOnce(row)
+      const payload = res.json?.result ?? res.json
+      const answer = payload?.answers?.folder
+      const probsByLetter = {}
+      let predictedLetter = null
+      if (res.ok && answer && typeof answer === 'object' && answer.choice !== undefined) {
+        const rawProbs = answer.probabilities && typeof answer.probabilities === 'object' ? answer.probabilities : {}
+        for (const [option, value] of Object.entries(rawProbs)) {
+          const letter = letterByOption.get(option)
+          if (!letter || typeof value !== 'number' || !Number.isFinite(value)) continue
+          probsByLetter[letter] = Math.max(0, Math.min(1, value))
+        }
+        const chosen = String(answer.choice)
+        predictedLetter = letterByOption.get(chosen) ?? (choices.some(([letter]) => letter === chosen) ? chosen : null)
+        if (predictedLetter) {
+          if (typeof probsByLetter[predictedLetter] !== 'number') {
+            const conf = typeof answer.confidence === 'number' && Number.isFinite(answer.confidence)
+              ? Math.max(0, Math.min(1, answer.confidence))
+              : 0
+            probsByLetter[predictedLetter] = conf
+          }
+        }
+      }
+      if (!res.ok) {
+        results[i] = { id: row.id, status: 'http_error', httpStatus: res.status, error: res.error, latencyMs: res.ms }
+      } else if (!predictedLetter) {
+        results[i] = { id: row.id, status: 'parse_error', sampled: answer?.choice ?? null, latencyMs: res.ms }
+      } else {
+        const probs = {}
+        for (let k = 0; k < n; k++) {
+          const letter = choices[k][0]
+          probs[letter] = probsByLetter[letter] ?? 0
+        }
+        const logs = choices.map(([letter]) => Math.log(Math.max(probs[letter], 1e-12)))
+        results[i] = {
+          id: row.id,
+          status: 'ok',
+          label: row.label,
+          expected: row.expected_output,
+          predicted: predictedLetter,
+          predictedLabel: choices.find(([letter]) => letter === predictedLetter)?.[1] ?? predictedLetter,
+          correct: predictedLetter === row.expected_output,
+          confidence: probs[predictedLetter],
+          probs,
+          logs,
+          expectedIdx: choices.findIndex(([, label]) => label === row.label),
+          latencyMs: res.ms,
+          callLatenciesMs: [res.ms],
+          usage: {
+            prompt_tokens: Number(payload?.usage?.input_tokens) || 0,
+            completion_tokens: Number(payload?.usage?.output_tokens) || 0,
+          },
+        }
+      }
+      done++
+      if (done % 10 === 0 || done === rows.length) console.log(`[bench] ${done}/${rows.length} done`)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, worker))
+
+  const metrics = computeMetrics(results, choices, 'confidence', {
+    inputPerM: spec.usdPerMTokens,
+    neuronsPerM: spec.neuronsPerMTokens,
+    note: `${spec.selector} $${spec.usdPerMTokens}/1M input tokens, output free`,
+  })
+  return {
+    metrics,
+    results,
+    model: spec.id,
+    clefModel: spec.selector,
+    thinkingOff: null,
+    providerAttempts: [],
+    fewShot: [],
+    permutations: 1,
+    calibration: null,
+  }
+}
+
 
 function printTable(name, m, label = '') {
   const pct = (x) => `${(x * 100).toFixed(1)}%`
@@ -612,7 +791,7 @@ function printTable(name, m, label = '') {
   }
   console.log('threshold | coverage | auto-accuracy')
   for (const t of m.thresholds) console.log(`  T=${t.T.toFixed(2)}   | ${pct(t.coverage).padStart(8)} | ${pct(t.autoAccuracy)}`)
-  console.log(`usage: ${m.usage.prompt} prompt + ${m.usage.completion} completion tokens  | est. cost ≈ $${m.estCostUsd.inputAt002perM.toFixed(4)} (linden-1 $0.02/1M input 환산)`)
+  console.log(`usage: ${m.usage.prompt} prompt + ${m.usage.completion} completion tokens  | est. cost ≈ $${m.estCostUsd.inputAt002perM.toFixed(4)} (${m.estCostUsd.note})${typeof m.estCostUsd.neurons === 'number' ? `  | neurons ≈ ${m.estCostUsd.neurons.toFixed(1)}` : ''}`)
 }
 
 
@@ -624,6 +803,7 @@ console.log(`[bench] dataset=${basename(resolveInput())} rows=${rows.length} sam
 
 let out
 if (provider === 'nvidia-logprobs') out = await runNvidiaLogprobs(sample, allRows, choices)
+else if (provider === 'cloudflare-clef') out = await runCloudflareClef(sample, choices)
 else if (provider === 'gradiated') await runGradiated(sample, choices)
 else { console.error(`Unknown provider: ${provider}`); process.exit(1) }
 
@@ -640,6 +820,7 @@ const summary = {
   runLabel: runLabel || null,
   provider,
   model: out.model,
+  clefModel: out.clefModel ?? null,
   thinkingOff: out.thinkingOff ?? null,
   sampled: sample.length,
   permutations: out.permutations ?? permutations,
