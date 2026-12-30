@@ -621,6 +621,13 @@ const allowed = new Map([
     "// full OAuth 2.1 dance. Keys are hashed and revocable.",
     "// This path runs before the API handler, so ensure the schema exists",
     "// (cheap after the first request thanks to the initialization cache).",
+    "// The OAuth provider only turns ExternalTokenError into a structured",
+    "// response; anything else it rethrows and workerd surfaces as a raw",
+    "// \"Error 1101\" page. Map unexpected failures (e.g. a cold-start",
+    "// database error) onto the provider's structured server_error.",
+  ]],
+  ["src/worker/mcp/error-response.ts", [
+    "/**\n * Last-resort handler for errors that escape the MCP request path outside the\n * per-tool try/catch (database initialization on a cold isolate, token lookups,\n * transport setup). Rethrowing surfaces to clients as a raw Cloudflare\n * \"Error 1101\" HTML page, so return a parseable 500 instead and keep the\n * details in the logs for `wrangler tail`.\n */",
   ]],
   ["src/worker/mcp/operations.ts", [
     "// The mutation itself failed before committing; remove the pending row",
@@ -848,6 +855,15 @@ const allowed = new Map([
     "// Second search in the same isolate: same fake database, no new vector read.",
     "// enabled flag (1) + version probe (1) + hydration (3), no vector rows.",
     "// The account indexes one more note; only that row comes back.",
+  ]],
+  ["tests/search-folder-lexical.test.ts", [
+    "/**\n * Regression tests for MCP `search_notes` with `folder` + `mode: \"lexical\"`.\n *\n * The lexical path builds an FTS5 MATCH query whose folder qualifier becomes an\n * `EXISTS` subquery on `folders`; these tests pin the exact SQL behavior against\n * a real SQLite engine behind a D1-shaped shim so a bind/placeholder mismatch\n * or bad clause ordering cannot silently return.\n */",
+    "// D1 rejects `undefined` binds; mirror the values the real path may pass.",
+    "/** Folder names to create (first one gets the IELTS note). */",
+    "/** Queue more notes than the FTS merge window, forcing the LIKE fallback. */",
+    "/** A second user sharing a folder that shares the first folder's name. */",
+    "// The folder qualifier matches by name across every folder the caller can",
+    "// read (own + shared), the same set listMcpFolders exposes.",
   ]],
   ["vite.config.ts", [
     "// Keep optional preview renderers and their language modules behind dynamic-import boundaries.",

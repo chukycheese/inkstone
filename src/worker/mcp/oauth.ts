@@ -1,4 +1,4 @@
-import { OAuthProvider } from '@cloudflare/workers-oauth-provider'
+import { ExternalTokenError, OAuthProvider } from '@cloudflare/workers-oauth-provider'
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { createMcpHandler } from 'agents/mcp/server'
 import { createApp } from '../app'
@@ -7,6 +7,7 @@ import type { Env } from '../env'
 import { d1ReadQuotaResponse, d1ReadQuotaRetryAfter } from '../lib/d1-quota'
 import { consumeAttemptBudget, ThrottleError } from '../lib/throttle'
 import { verifyMcpApiKey } from './api-keys'
+import { mcpUnexpectedErrorResponse } from './error-response'
 import { createInkstoneMcpServer, type McpAuthProps } from './server'
 import { isMcpEnabled, MCP_SUPPORTED_SCOPES } from './settings'
 
@@ -19,7 +20,7 @@ export class InkstoneMcpApi extends WorkerEntrypoint<Env, McpAuthProps> {
     } catch (error) {
       const retryAfter = d1ReadQuotaRetryAfter(error)
       if (retryAfter !== null) return d1ReadQuotaResponse(retryAfter)
-      throw error
+      return mcpUnexpectedErrorResponse(error)
     }
   }
 
@@ -110,14 +111,27 @@ function providerForOrigin(origin: string, env: Env): OAuthProvider<Env> {
     // plain `Authorization: Bearer ink_...` header instead of running the
     // full OAuth 2.1 dance. Keys are hashed and revocable.
     resolveExternalToken: async ({ token, env }) => {
-      // This path runs before the API handler, so ensure the schema exists
-      // (cheap after the first request thanks to the initialization cache).
-      await initializeDatabase(env)
-      const auth = await verifyMcpApiKey(env.DB, token)
-      if (!auth) return null
-      return {
-        props: { userId: auth.userId, role: auth.role, scopes: auth.scopes },
-        audience: mcpResource,
+      try {
+        // This path runs before the API handler, so ensure the schema exists
+        // (cheap after the first request thanks to the initialization cache).
+        await initializeDatabase(env)
+        const auth = await verifyMcpApiKey(env.DB, token)
+        if (!auth) return null
+        return {
+          props: { userId: auth.userId, role: auth.role, scopes: auth.scopes },
+          audience: mcpResource,
+        }
+      } catch (error) {
+        // The OAuth provider only turns ExternalTokenError into a structured
+        // response; anything else it rethrows and workerd surfaces as a raw
+        // "Error 1101" page. Map unexpected failures (e.g. a cold-start
+        // database error) onto the provider's structured server_error.
+        console.error('[inkstone] MCP API key verification failed:', error)
+        throw new ExternalTokenError('temporarily_unavailable', {
+          description: 'Inkstone could not verify the API key; try again shortly',
+          statusCode: 503,
+          headers: { 'Retry-After': '5' },
+        })
       }
     },
     clientRegistrationCallback: async ({ request }) => {
