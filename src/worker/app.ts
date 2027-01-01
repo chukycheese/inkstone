@@ -14,6 +14,7 @@ import { avatarRoutes } from './routes/avatars'
 import { backupRoutes } from './routes/backup'
 import { settingsRoutes } from './routes/settings'
 import { shareManageRoutes, sharePageRoutes, shareRoutes } from './routes/share'
+import { liteRoutes } from './routes/lite'
 import { transferRoutes } from './routes/transfer'
 import { updateRoutes } from './routes/update'
 import { captureRoutes } from './routes/capture'
@@ -70,9 +71,19 @@ export function createApp() {
     c.set('database', await initializeDatabase(c.env))
     await next()
   })
+  app.use('/lite', async (c, next) => {
+    c.set('database', await initializeDatabase(c.env))
+    await next()
+  })
+  app.use('/lite/*', async (c, next) => {
+    c.set('database', await initializeDatabase(c.env))
+    await next()
+  })
 
   app.use('/api/*', loadSession)
   app.use('/authorize', loadSession)
+  app.use('/lite', loadSession)
+  app.use('/lite/*', loadSession)
 
   app.get('/api/health', async (c) => {
     const database = c.get('database')
@@ -121,6 +132,7 @@ export function createApp() {
 
 
   app.route('/s', sharePageRoutes)
+  app.route('/lite', liteRoutes)
   app.route('/', mcpAuthorizeRoutes)
 
 
