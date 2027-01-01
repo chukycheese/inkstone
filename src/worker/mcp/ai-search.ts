@@ -25,6 +25,19 @@ const AI_DRAIN_CURSOR_META_KEY = 'ai-index-drain-user-v1'
 const ENQUEUE_CHUNK = 200
 export const RRF_K = 60
 
+// Vectorize reads drop the 2,000-row D1 BLOB scan for one ANN query. topK is
+// pushed to the 100 cap with `returnMetadata: "none"` because only `user_id`
+// is pre-filtered in the index: tags/folder/starred/archived are re-checked
+// during D1 hydration, and a narrow tag filter would otherwise lose every hit
+// inside a small topK slice (issue #39 review, "topK headroom").
+export const VECTORIZE_TOP_K = 100
+const VECTORIZE_DELETE_BATCH = 1_000
+
+interface VectorizeCandidateMatch {
+  id: string
+  score: number
+}
+
 export type AiIndexKind = 'embed' | 'delete'
 
 export interface AiSearchStatus {
@@ -186,16 +199,29 @@ export async function enqueueAllNotesForIndex(
   return enqueued
 }
 
-export async function clearAiIndex(db: D1Database, userId: string): Promise<number> {
-  const row = await db.prepare(
-    `SELECT COUNT(*) AS n FROM ai_note_embeddings WHERE user_id = ?1`,
-  ).bind(userId).first<{ n: number }>()
+export async function clearAiIndex(env: Env, db: D1Database, userId: string): Promise<number> {
+  // Collect the note_ids BEFORE any D1 delete: the embedding rows are the only
+  // record of which vectors to remove from the index.
+  const noteIds: string[] = []
+  let cursor = ''
+  for (;;) {
+    const { results } = await db.prepare(
+      `SELECT note_id FROM ai_note_embeddings
+        WHERE user_id = ?1 AND note_id > ?2
+        ORDER BY note_id ASC LIMIT ?3`,
+    ).bind(userId, cursor, VECTORIZE_DELETE_BATCH).all<{ note_id: string }>()
+    if (!results.length) break
+    for (const row of results) noteIds.push(row.note_id)
+    if (results.length < VECTORIZE_DELETE_BATCH) break
+    cursor = results[results.length - 1]!.note_id
+  }
+  await deleteVectorsFromVectorize(env, noteIds)
   await db.batch([
     db.prepare(`DELETE FROM ai_note_embeddings WHERE user_id = ?1`).bind(userId),
     db.prepare(`DELETE FROM ai_index_queue WHERE user_id = ?1`).bind(userId),
   ])
   clearAdhocNoteVectorsForUser(userId)
-  return row?.n ?? 0
+  return noteIds.length
 }
 
 
@@ -259,6 +285,7 @@ async function processQueueItem(env: Env, userId: string, item: QueueRow): Promi
           WHERE user_id = ?1 AND note_id = ?2 AND kind = ?3 AND created_at = ?4`,
       ).bind(userId, item.note_id, item.kind, item.created_at),
     ])
+    await deleteVectorsFromVectorize(env, [item.note_id])
     return
   }
   const note = await db.prepare(
@@ -276,6 +303,7 @@ async function processQueueItem(env: Env, userId: string, item: QueueRow): Promi
           WHERE user_id = ?1 AND note_id = ?2 AND kind = ?3 AND created_at = ?4`,
       ).bind(userId, item.note_id, item.kind, item.created_at),
     ])
+    await deleteVectorsFromVectorize(env, [item.note_id])
     return
   }
   const text = `${note.title}\n${note.content}`.slice(0, EMBED_TEXT_MAX_CHARS)
@@ -302,6 +330,7 @@ async function processQueueItem(env: Env, userId: string, item: QueueRow): Promi
         WHERE user_id = ?1 AND note_id = ?2 AND kind = ?3 AND created_at = ?4`,
     ).bind(userId, item.note_id, item.kind, item.created_at),
   ])
+  await syncNoteVectorToVectorize(env, userId, item.note_id, vector)
 }
 
 
@@ -418,6 +447,103 @@ export function semanticCacheKey(userId: string, filters: SemanticFilters): stri
 }
 
 
+// ---------------------------------------------------------------------------
+// Vectorize bridge (issue #39). D1 `ai_note_embeddings` stays the source of
+// truth: reads hydrate through D1 and fall back to it on any Vectorize
+// failure, writes keep the D1 row as the reseed source, and clears delete the
+// Vectorize copies from that D1 id list.
+// ---------------------------------------------------------------------------
+
+/**
+ * Every `user_id` whose vectors the caller may see: their own embeddings plus
+ * the owners of folders shared with them, the same access domain the D1
+ * vector query and `noteAccessSql` hydration enforce.
+ */
+export async function semanticVectorizeUserIds(db: D1Database, userId: string): Promise<string[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT fs.owner_user_id AS owner_user_id FROM folder_shares fs
+        JOIN folders sf ON sf.id = fs.folder_id AND sf.deleted_at IS NULL AND sf.user_id = fs.owner_user_id
+       WHERE fs.grantee_user_id = ?1`,
+    )
+    .bind(userId)
+    .all<{ owner_user_id: string }>()
+  return [userId, ...new Set(results.map((row) => row.owner_user_id))]
+}
+
+/**
+ * One ANN query for the caller's candidate shortlist. Returns null when no
+ * Vectorize binding is configured (callers then use the D1 cosine path) and
+ * throws on Vectorize errors (callers catch and fall back). Metadata is not
+ * returned: only ids and cosine scores are needed for hydration.
+ */
+async function queryVectorizeCandidates(
+  env: Env,
+  db: D1Database,
+  userId: string,
+  queryVector: Float32Array,
+  topK: number,
+): Promise<VectorizeCandidateMatch[] | null> {
+  const vectorize = env.VECTORIZE
+  if (!vectorize) return null
+  const allowedUserIds = await semanticVectorizeUserIds(db, userId)
+  const { matches } = await vectorize.query(queryVector, {
+    topK,
+    filter: { user_id: { $in: allowedUserIds } },
+    returnMetadata: 'none',
+  })
+  return matches.map((match) => ({ id: match.id, score: match.score }))
+}
+
+/**
+ * Best-effort Vectorize upsert for one freshly embedded note. Never throws:
+ * the D1 embedding row was already written and stays the reseed source, so a
+ * failed upsert must not fail (and re-block) the queue drain. Returns whether
+ * the upsert reached the index.
+ */
+export async function syncNoteVectorToVectorize(
+  env: Env,
+  userId: string,
+  noteId: string,
+  vector: Float32Array,
+): Promise<boolean> {
+  const vectorize = env.VECTORIZE
+  if (!vectorize) return false
+  try {
+    await vectorize.upsert([{ id: noteId, values: vector, metadata: { user_id: userId } }])
+    return true
+  } catch (error) {
+    console.warn('[inkstone] Vectorize upsert failed; keeping D1 embedding for reseed:', error instanceof Error ? error.message : error)
+    return false
+  }
+}
+
+/**
+ * Best-effort Vectorize deleteByIds in batches of at most 1,000 ids (the
+ * Workers API upsert/delete cap). Never throws: a failed batch leaves stale
+ * vectors that D1 hydration filters out, and the documented
+ * `delete-vectors-by-metadata-filter` repair removes them.
+ */
+export async function deleteVectorsFromVectorize(
+  env: Env,
+  noteIds: readonly string[],
+): Promise<number> {
+  const vectorize = env.VECTORIZE
+  if (!vectorize || !noteIds.length) return 0
+  let deleted = 0
+  for (let offset = 0; offset < noteIds.length; offset += VECTORIZE_DELETE_BATCH) {
+    const batch = [...noteIds.slice(offset, offset + VECTORIZE_DELETE_BATCH)]
+    try {
+      await vectorize.deleteByIds(batch)
+      deleted += batch.length
+    } catch (error) {
+      console.warn('[inkstone] Vectorize delete failed; D1 rows stay the source of truth:', error instanceof Error ? error.message : error)
+    }
+  }
+  return deleted
+}
+
+
 export async function searchSemanticNotes(
   env: Env,
   db: D1Database,
@@ -427,6 +553,68 @@ export async function searchSemanticNotes(
 ): Promise<SemanticSearchHit[] | null> {
   if (!env.AI || !await isAiSearchEnabled(db, userId)) return null
   const queryVector = await embedText(env.AI, query)
+  const vectorizeHits = await searchSemanticNotesVectorize(env, db, userId, queryVector, filters)
+  if (vectorizeHits) return vectorizeHits
+  return searchSemanticNotesD1(db, userId, queryVector, filters)
+}
+
+/**
+ * Vectorize read path. Returns null — never throws — when the D1 cosine path
+ * must run instead: no binding, an empty candidate slice (a zero-hit index
+ * means vectors are missing for this access domain, e.g. before the one-time
+ * backfill or while a queue drain is still catching up), or a Vectorize
+ * error, which is warned about here so callers keep one code shape.
+ */
+async function searchSemanticNotesVectorize(
+  env: Env,
+  db: D1Database,
+  userId: string,
+  queryVector: Float32Array,
+  filters: SemanticFilters,
+): Promise<SemanticSearchHit[] | null> {
+  let matches: VectorizeCandidateMatch[]
+  try {
+    const candidates = await queryVectorizeCandidates(env, db, userId, queryVector, VECTORIZE_TOP_K)
+    if (!candidates?.length) return null
+    matches = candidates
+  } catch (error) {
+    console.warn('[inkstone] Vectorize semantic search failed; falling back to D1:', error instanceof Error ? error.message : error)
+    return null
+  }
+
+  // Hydrate every match, not just the first 80: tags/folder/starred/archived
+  // are re-checked per note here, so the D1 hydration itself is the filter.
+  const notes = await hydrateSemanticNotes(db, userId, matches.map((match) => match.id), filters)
+  const byId = new Map(notes.map((note) => [note.id, note]))
+
+  const hits: SemanticSearchHit[] = []
+  for (const match of matches) {
+    if (hits.length >= SEMANTIC_TOP_K) break
+    const note = byId.get(match.id)
+    if (!note) continue
+    hits.push({
+      id: note.id,
+      title: note.title,
+      excerpt: note.excerpt,
+      rev: note.rev,
+      updatedAt: note.updated_at,
+      score: match.score,
+    })
+  }
+
+  return hits.sort((a, b) =>
+    b.score - a.score ||
+    b.updatedAt - a.updatedAt ||
+    a.id.localeCompare(b.id),
+  )
+}
+
+async function searchSemanticNotesD1(
+  db: D1Database,
+  userId: string,
+  queryVector: Float32Array,
+  filters: SemanticFilters,
+): Promise<SemanticSearchHit[]> {
   const entry = await loadSemanticCandidates(db, userId, filters)
   if (!entry.candidates.length) return []
 
@@ -815,15 +1003,16 @@ export async function findRelatedNotes(
     try {
       const sourceVector = await loadOrEmbedNoteVector(env.AI, db, userId, note)
       if (sourceVector) {
-        const entry = await loadSemanticCandidates(db, userId, {})
-        const scored = entry.candidates
-          .filter((candidate) => candidate.id !== note.id)
-          .map((candidate) => ({
-            id: candidate.id,
-            score: cosineSimilarity(sourceVector, candidate.vector),
-          }))
-          .filter((item) => item.score > 0)
-          .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+        let scored: Array<{ id: string; score: number }>
+        try {
+          scored = await relatedNotesVectorizeScores(env, db, userId, sourceVector, note.id, limit)
+        } catch (error) {
+          console.warn('[inkstone] Vectorize related-notes lookup failed; falling back to D1:', error instanceof Error ? error.message : error)
+          scored = []
+        }
+        if (!scored.length) {
+          scored = await relatedScoresD1(db, userId, sourceVector, note.id)
+        }
 
         if (scored.length > 0) {
           const shortlist = scored.slice(0, limit * RELATED_HYDRATE_MULTIPLIER).map((item) => item.id)
@@ -857,6 +1046,49 @@ export async function findRelatedNotes(
     related: await findRelatedNotesFallback(db, userId, note, limit),
     mode: 'fallback',
   }
+}
+
+/**
+ * Vectorize scoring for related notes: one ANN query for `limit * 3 + 1`
+ * neighbors (the +1 covers the source note itself being indexed and filtered
+ * out). Returns null — never throws — when there is no binding or the index
+ * holds nothing for this access domain (callers then run the D1 cosine scan);
+ * Vectorize errors propagate to the caller's catch, which warns and falls
+ * back the same way.
+ */
+async function relatedNotesVectorizeScores(
+  env: Env,
+  db: D1Database,
+  userId: string,
+  sourceVector: Float32Array,
+  sourceNoteId: string,
+  limit: number,
+): Promise<Array<{ id: string; score: number }>> {
+  const matches = await queryVectorizeCandidates(
+    env, db, userId, sourceVector, limit * RELATED_HYDRATE_MULTIPLIER + 1,
+  )
+  if (!matches?.length) return []
+  return matches
+    .filter((match) => match.id !== sourceNoteId && match.score > 0)
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+}
+
+/** D1 cosine scoring the Vectorize path mirrors; unchanged behavior. */
+async function relatedScoresD1(
+  db: D1Database,
+  userId: string,
+  sourceVector: Float32Array,
+  sourceNoteId: string,
+): Promise<Array<{ id: string; score: number }>> {
+  const entry = await loadSemanticCandidates(db, userId, {})
+  return entry.candidates
+    .filter((candidate) => candidate.id !== sourceNoteId)
+    .map((candidate) => ({
+      id: candidate.id,
+      score: cosineSimilarity(sourceVector, candidate.vector),
+    }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
 }
 
 async function loadOrEmbedNoteVector(
@@ -1123,6 +1355,50 @@ async function collectRecentLikeRelatedCandidates(
   return [...recent.results, ...shared.results]
 }
 
+/**
+ * Vectorize scoring for tag suggestions: one ANN query for
+ * `SUGGEST_TAG_SIMILAR_NOTES_LIMIT + 1` neighbors (the +1 covers the note
+ * being edited itself when it is already indexed). Returns null — never
+ * throws — when there is no binding or the index holds nothing for this
+ * access domain (callers then run the D1 cosine scan); Vectorize errors
+ * propagate to the caller's catch, which warns and falls back the same way.
+ */
+async function suggestTagsVectorizeScores(
+  env: Env,
+  db: D1Database,
+  userId: string,
+  queryVector: Float32Array,
+  excludeNoteId: string | undefined,
+): Promise<Array<{ id: string; score: number }>> {
+  const matches = await queryVectorizeCandidates(
+    env, db, userId, queryVector, SUGGEST_TAG_SIMILAR_NOTES_LIMIT + 1,
+  )
+  if (!matches?.length) return []
+  return matches
+    .filter((match) => match.id !== excludeNoteId && match.score >= SUGGEST_TAG_MIN_SIMILARITY)
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+    .slice(0, SUGGEST_TAG_SIMILAR_NOTES_LIMIT)
+}
+
+/** D1 cosine scoring the Vectorize path mirrors; unchanged behavior. */
+async function suggestTagsScoresD1(
+  db: D1Database,
+  userId: string,
+  queryVector: Float32Array,
+  excludeNoteId: string | undefined,
+): Promise<Array<{ id: string; score: number }>> {
+  const entry = await loadSemanticCandidates(db, userId, {})
+  return entry.candidates
+    .filter((candidate) => candidate.id !== excludeNoteId)
+    .map((candidate) => ({
+      id: candidate.id,
+      score: cosineSimilarity(queryVector, candidate.vector),
+    }))
+    .filter((item) => item.score >= SUGGEST_TAG_MIN_SIMILARITY)
+    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+    .slice(0, SUGGEST_TAG_SIMILAR_NOTES_LIMIT)
+}
+
 export async function suggestSemanticTags(
   env: Env,
   db: D1Database,
@@ -1153,16 +1429,16 @@ export async function suggestSemanticTags(
       if (text.trim()) {
         const queryVector = await embedText(env.AI, text)
         usedSemantic = true
-        const entry = await loadSemanticCandidates(db, userId, {})
-        const similar = entry.candidates
-          .filter((candidate) => candidate.id !== input.noteId)
-          .map((candidate) => ({
-            id: candidate.id,
-            score: cosineSimilarity(queryVector, candidate.vector),
-          }))
-          .filter((item) => item.score >= SUGGEST_TAG_MIN_SIMILARITY)
-          .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
-          .slice(0, SUGGEST_TAG_SIMILAR_NOTES_LIMIT)
+        let similar: Array<{ id: string; score: number }>
+        try {
+          similar = await suggestTagsVectorizeScores(env, db, userId, queryVector, input.noteId)
+        } catch (error) {
+          console.warn('[inkstone] Vectorize tag-suggestion lookup failed; falling back to D1:', error instanceof Error ? error.message : error)
+          similar = []
+        }
+        if (!similar.length) {
+          similar = await suggestTagsScoresD1(db, userId, queryVector, input.noteId)
+        }
 
         if (similar.length > 0) {
           const scoreByNote = new Map(similar.map((item) => [item.id, item.score]))
