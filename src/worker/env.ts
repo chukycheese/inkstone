@@ -29,6 +29,14 @@ export interface Env {
   }
 
   /**
+   * Optional Vectorize index ("inkstone-notes", 1024 dims, cosine) backing
+   * semantic search. Optional so reads and writes fall back to the D1
+   * `ai_note_embeddings` tables whenever the binding is missing, the index is
+   * unreachable, or a Vectorize call throws.
+   */
+  VECTORIZE?: Vectorize
+
+  /**
    * Optional folder-classifier engine switch: "clef-2" or "clef-flash" routes
    * shadow folder suggestions through Workers AI's Clef decision model, and any
    * Clef failure or quota error falls back to the TF-IDF classifier. Unset or

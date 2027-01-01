@@ -57,6 +57,10 @@ storage = "sqlite"
 [ai]
 binding = "AI"
 
+[[vectorize]]
+binding = "VECTORIZE"
+index_name = "inkstone-notes"
+
 [triggers]
 crons = ["0 * * * *", "15,45 * * * *"]
 

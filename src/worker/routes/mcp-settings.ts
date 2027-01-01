@@ -135,7 +135,7 @@ mcpSettingsRoutes.post('/ai-search/reindex', async (c) => {
 })
 
 mcpSettingsRoutes.post('/ai-search/clear', async (c) => {
-  const removed = await clearAiIndex(c.env.DB, c.get('userId'))
+  const removed = await clearAiIndex(c.env, c.env.DB, c.get('userId'))
   return c.json({ ok: true, removed })
 })
 
